@@ -47,8 +47,12 @@ export const NAS_SOURCE_ROOT = path.resolve(
     ? path.resolve(APP_ROOT, process.env.PHOTO_ROOT)
     : path.resolve(DATA_DIR, 'nas_source', 'Kevin Media Archive', '02-Personal')
 );
-export const CACHE_DIR = path.resolve(DATA_DIR, 'cache');
-export const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
+export const CACHE_DIR = path.resolve(
+  process.env.CACHE_DIR ? path.resolve(APP_ROOT, process.env.CACHE_DIR) : path.resolve(DATA_DIR, 'cache')
+);
+export const BACKUP_DIR = path.resolve(
+  process.env.BACKUP_DIR ? path.resolve(APP_ROOT, process.env.BACKUP_DIR) : path.resolve(DATA_DIR, 'backups')
+);
 
 const GENERATED_ASSETS_DIR = path.resolve(APP_ROOT, 'src', 'assets', 'images');
 
