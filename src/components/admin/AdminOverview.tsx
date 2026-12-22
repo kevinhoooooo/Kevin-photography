@@ -33,12 +33,14 @@ export function AdminOverview({ onNavigateTab }: AdminOverviewProps) {
     setScanning(true);
     setNotice(null);
     try {
-      const res = await apiFetch<{ job: { scannedCount: number; newCount: number; missingCount: number } }>(
+      const res = await apiFetch<{ job: { status: string; scannedCount: number; newCount: number; missingCount: number } }>(
         '/api/sync/scan',
         { method: 'POST' }
       );
       setNotice(
-        `Scan complete: ${res.job.scannedCount} inspected · ${res.job.newCount} new · ${res.job.missingCount} missing`
+        res.job.status === 'RUNNING'
+          ? 'Scan started in the background. You can keep browsing or open NAS Sync to follow live progress.'
+          : `Scan status: ${res.job.status} · ${res.job.scannedCount} inspected · ${res.job.newCount} new · ${res.job.missingCount} missing`
       );
       await load();
     } catch (err) {

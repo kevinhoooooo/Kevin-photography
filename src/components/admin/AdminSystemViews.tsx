@@ -240,6 +240,16 @@ export function AdminSync() {
     load();
   }, []);
 
+  useEffect(() => {
+    if (!statusInfo?.active) return;
+    const timer = setInterval(() => {
+      load().catch(() => {});
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [Boolean(statusInfo?.active)]);
+
+  const isRunning = scanning || Boolean(statusInfo?.active);
+
   const runScan = async (endpoint = '/api/sync/scan') => {
     setScanning(true);
     try {
@@ -256,7 +266,7 @@ export function AdminSync() {
         <div>
           <h1 className="font-editorial text-3xl sm:text-4xl font-normal text-[#F2F2F2]">NAS Sync</h1>
           <p className="mt-1 text-xs text-[#999999]">
-            Incremental read-only indexing across mounted photography directories.
+            Non-blocking incremental read-only indexing across mounted photography directories.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -272,15 +282,29 @@ export function AdminSync() {
           )}
           <button
             type="button"
-            disabled={scanning}
+            disabled={isRunning}
             onClick={() => runScan('/api/sync/scan')}
             className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#F2F2F2] text-[#0A0A0A] text-xs font-semibold hover:bg-white disabled:opacity-50 cursor-pointer"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-            {scanning ? 'Scanning...' : 'Run Incremental Scan'}
+            <RefreshCw className={`h-3.5 w-3.5 ${isRunning ? 'animate-spin' : ''}`} />
+            {isRunning ? 'Scanning...' : 'Run Incremental Scan'}
           </button>
         </div>
       </div>
+
+      {statusInfo?.active && (
+        <div className="border border-[#333333] bg-[#121212] p-5 text-xs space-y-2">
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-[#F2F2F2] font-medium">Background scan running</span>
+            <span className="font-mono text-[#CCCCCC] tabular-nums">
+              {statusInfo.active.scannedCount} scanned · {statusInfo.active.newCount} new · {statusInfo.active.updatedCount} updated · {statusInfo.active.errorCount} errors
+            </span>
+          </div>
+          <p className="font-mono text-[11px] text-[#8E8E8E] truncate">
+            {statusInfo.active.currentPath || 'Scanning archive...'}
+          </p>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 border border-[#262626] bg-[#262626] gap-px text-xs">
         <div className="bg-[#0E0E0E] p-5">

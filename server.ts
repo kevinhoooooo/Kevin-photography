@@ -19,7 +19,7 @@ import {
   updateAdminPassword,
   verifyCredentials,
 } from './server/auth';
-import { cancelActiveScan, getActiveScanJob, runNasScan } from './server/scanner';
+import { cancelActiveScan, getActiveScanJob, startNasScan } from './server/scanner';
 import {
   APP_ROOT,
   BACKUP_DIR,
@@ -943,11 +943,11 @@ app.patch('/api/site-config', requireAuth, (req, res) => {
   res.json({ config: cfg });
 });
 
-// NAS Sync
-app.post('/api/sync/scan', requireAuth, async (req, res) => {
+// NAS Sync (non-blocking background execution so healthchecks & UI stay responsive)
+app.post('/api/sync/scan', requireAuth, (req, res) => {
   const actor = getActor(req);
-  const job = await runNasScan('MANUAL', actor);
-  res.json({ job });
+  const job = startNasScan('MANUAL', actor);
+  res.status(202).json({ job });
 });
 
 app.get('/api/sync/status', requireAuth, (_req, res) => {
@@ -971,9 +971,9 @@ app.post('/api/sync/cancel', requireAuth, (_req, res) => {
   res.json({ ok: cancelled });
 });
 
-app.post('/api/sync/retry', requireAuth, async (req, res) => {
-  const job = await runNasScan('RETRY', getActor(req));
-  res.json({ job });
+app.post('/api/sync/retry', requireAuth, (req, res) => {
+  const job = startNasScan('RETRY', getActor(req));
+  res.status(202).json({ job });
 });
 
 // Audit Logs

@@ -6,9 +6,14 @@ import { NAS_SOURCE_ROOT, addAuditLog, getDb, isPathInside, saveDb } from './sto
 
 const RAW_EXTENSIONS = new Set(['ARW', 'NEF', 'CR2', 'CR3', 'DNG']);
 const IGNORED_BASENAMES = new Set(['.DS_Store', 'Thumbs.db']);
+const FINGERPRINT_CHUNK_BYTES = 64 * 1024; // 64KB head + 64KB tail + size = instant & tiny RAM
 
 let activeJobId: string | null = null;
 let cancelRequested = false;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 function readJpegDimensions(buf: Buffer): { width: number; height: number } | null {
   if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
@@ -39,19 +44,55 @@ function readPngDimensions(buf: Buffer): { width: number; height: number } | nul
   };
 }
 
-function readImageDimensions(filePath: string, ext: string): { width: number; height: number } {
+async function readImageDimensionsAsync(
+  filePath: string,
+  ext: string,
+  fileSize: number
+): Promise<{ width: number; height: number }> {
+  let handle: fs.promises.FileHandle | null = null;
   try {
-    const fd = fs.openSync(filePath, 'r');
-    const maxLen = Math.min(fs.fstatSync(fd).size, 256 * 1024);
-    const buf = Buffer.alloc(maxLen);
-    fs.readSync(fd, buf, 0, maxLen, 0);
-    fs.closeSync(fd);
-    if (ext === 'JPG' || ext === 'JPEG') return readJpegDimensions(buf) ?? { width: 1600, height: 1067 };
-    if (ext === 'PNG') return readPngDimensions(buf) ?? { width: 1600, height: 1067 };
+    handle = await fs.promises.open(filePath, 'r');
+    const maxLen = Math.min(fileSize, 128 * 1024);
+    const buf = Buffer.allocUnsafe(maxLen);
+    const { bytesRead } = await handle.read(buf, 0, maxLen, 0);
+    const slice = buf.subarray(0, bytesRead);
+    if (ext === 'JPG' || ext === 'JPEG') return readJpegDimensions(slice) ?? { width: 1600, height: 1067 };
+    if (ext === 'PNG') return readPngDimensions(slice) ?? { width: 1600, height: 1067 };
   } catch {
-    // fallback
+    // fallback below
+  } finally {
+    await handle?.close().catch(() => {});
   }
   return { width: 1600, height: 1067 };
+}
+
+/**
+ * Fast, low-memory file fingerprint using file size + first 64KB + last 64KB.
+ * Prevents loading multi-megabyte RAW/JPEG files into RAM or freezing the event loop.
+ */
+async function computeFastFingerprint(filePath: string, fileSize: number): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  hash.update(String(fileSize));
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, 'r');
+    const headLen = Math.min(fileSize, FINGERPRINT_CHUNK_BYTES);
+    if (headLen > 0) {
+      const headBuf = Buffer.allocUnsafe(headLen);
+      const { bytesRead } = await handle.read(headBuf, 0, headLen, 0);
+      hash.update(headBuf.subarray(0, bytesRead));
+    }
+    if (fileSize > FINGERPRINT_CHUNK_BYTES) {
+      const tailOffset = Math.max(FINGERPRINT_CHUNK_BYTES, fileSize - FINGERPRINT_CHUNK_BYTES);
+      const tailLen = fileSize - tailOffset;
+      const tailBuf = Buffer.allocUnsafe(tailLen);
+      const { bytesRead } = await handle.read(tailBuf, 0, tailLen, tailOffset);
+      hash.update(tailBuf.subarray(0, bytesRead));
+    }
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  return hash.digest('hex');
 }
 
 function shouldIgnoreEntry(name: string): boolean {
@@ -62,15 +103,22 @@ function shouldIgnoreEntry(name: string): boolean {
   return false;
 }
 
-function collectFiles(dir: string, allowedExts: Set<string>, out: string[] = []): string[] {
-  if (!fs.existsSync(dir) || !isPathInside(NAS_SOURCE_ROOT, dir)) return out;
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+async function collectFilesAsync(dir: string, allowedExts: Set<string>, out: string[]): Promise<void> {
+  if (cancelRequested || !isPathInside(NAS_SOURCE_ROOT, dir)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  await yieldToEventLoop();
   for (const entry of entries) {
+    if (cancelRequested) return;
     if (shouldIgnoreEntry(entry.name)) continue;
     const full = path.resolve(dir, entry.name);
     if (!isPathInside(NAS_SOURCE_ROOT, full)) continue;
     if (entry.isDirectory()) {
-      collectFiles(full, allowedExts, out);
+      await collectFilesAsync(full, allowedExts, out);
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).replace('.', '').toUpperCase();
       if (allowedExts.has(ext)) {
@@ -78,15 +126,16 @@ function collectFiles(dir: string, allowedExts: Set<string>, out: string[] = [])
       }
     }
   }
-  return out;
 }
 
 function slugify(input: string): string {
-  return input
-    .toLowerCase()
-    .replace(/^\d+[-_\s]*/, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '') || 'item';
+  return (
+    input
+      .toLowerCase()
+      .replace(/^\d+[-_\s]*/, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'item'
+  );
 }
 
 export function getActiveScanJob(): ScanJob | null {
@@ -101,39 +150,34 @@ export function cancelActiveScan(): boolean {
   return true;
 }
 
-export async function runNasScan(trigger: ScanJob['trigger'], username: string): Promise<ScanJob> {
+async function executeScanJob(job: ScanJob, username: string): Promise<void> {
   const db = getDb();
-  if (activeJobId) {
-    const existing = db.scanJobs.find((j) => j.id === activeJobId);
-    if (existing && existing.status === 'RUNNING') return existing;
-  }
-
-  cancelRequested = false;
-  const jobId = `scan-${crypto.randomUUID().slice(0, 8)}`;
-  const job: ScanJob = {
-    id: jobId,
-    status: 'RUNNING',
-    startedAt: new Date().toISOString(),
-    finishedAt: null,
-    scannedCount: 0,
-    newCount: 0,
-    updatedCount: 0,
-    missingCount: 0,
-    errorCount: 0,
-    currentPath: '02-Personal',
-    errorMessage: null,
-    trigger,
-  };
-  db.scanJobs.unshift(job);
-  if (db.scanJobs.length > 50) db.scanJobs = db.scanJobs.slice(0, 50);
-  activeJobId = jobId;
-  saveDb(db);
-
   try {
-    const allowedExts = new Set(db.siteConfig.supportedExtensions.map((e) => e.toUpperCase()));
-    const discoveredFiles = collectFiles(NAS_SOURCE_ROOT, allowedExts);
-    const seenPhotoIds = new Set<string>();
+    // Safeguard: never mark all photos missing if source mount is absent/unmounted
+    if (!fs.existsSync(NAS_SOURCE_ROOT)) {
+      job.status = 'FAILED';
+      job.finishedAt = new Date().toISOString();
+      job.errorMessage = `Source directory is not accessible: ${NAS_SOURCE_ROOT}`;
+      addAuditLog(db, username, 'SCAN_FAILED', 'SCAN', job.id, job.errorMessage);
+      saveDb(db);
+      return;
+    }
 
+    const allowedExts = new Set(db.siteConfig.supportedExtensions.map((e) => e.toUpperCase()));
+    const discoveredFiles: string[] = [];
+    job.currentPath = 'Discovering files...';
+    await collectFilesAsync(NAS_SOURCE_ROOT, allowedExts, discoveredFiles);
+
+    if (cancelRequested) {
+      job.status = 'CANCELLED';
+      job.currentPath = null;
+      job.finishedAt = new Date().toISOString();
+      addAuditLog(db, username, 'SCAN_CANCELLED', 'SCAN', job.id, 'Cancelled during directory discovery.');
+      saveDb(db);
+      return;
+    }
+
+    const seenPhotoIds = new Set<string>();
     const byFingerprint = new Map<string, Photo>();
     const byRelPath = new Map<string, Photo>();
     for (const p of db.photos) {
@@ -141,14 +185,16 @@ export async function runNasScan(trigger: ScanJob['trigger'], username: string):
       if (p.relativePath) byRelPath.set(p.relativePath, p);
     }
 
+    let dirtyCount = 0;
+
     for (const fullPath of discoveredFiles) {
       if (cancelRequested) {
         job.status = 'CANCELLED';
+        job.currentPath = null;
         job.finishedAt = new Date().toISOString();
-        addAuditLog(db, username, 'SCAN_CANCELLED', 'SCAN', jobId, `Cancelled after ${job.scannedCount} files.`);
+        addAuditLog(db, username, 'SCAN_CANCELLED', 'SCAN', job.id, `Cancelled after ${job.scannedCount} files.`);
         saveDb(db);
-        activeJobId = null;
-        return job;
+        return;
       }
 
       const relPath = path.relative(NAS_SOURCE_ROOT, fullPath).split(path.sep).join('/');
@@ -156,27 +202,30 @@ export async function runNasScan(trigger: ScanJob['trigger'], username: string):
       job.scannedCount += 1;
 
       try {
-        const stat = fs.statSync(fullPath);
+        const stat = await fs.promises.stat(fullPath);
         const existingByPath = byRelPath.get(relPath);
         const fileName = path.basename(fullPath);
         const ext = path.extname(fullPath).replace('.', '').toUpperCase();
         const isRaw = RAW_EXTENSIONS.has(ext);
+        const mtimeIso = stat.mtime.toISOString();
 
         if (
           existingByPath &&
           existingByPath.fileSize === stat.size &&
-          existingByPath.fileModifiedAt === stat.mtime.toISOString()
+          existingByPath.fileModifiedAt === mtimeIso
         ) {
           if (existingByPath.isMissing) {
             existingByPath.isMissing = false;
             existingByPath.updatedAt = new Date().toISOString();
             job.updatedCount += 1;
+            dirtyCount += 1;
           }
           seenPhotoIds.add(existingByPath.id);
+          await yieldToEventLoop();
           continue;
         }
 
-        const hash = crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex');
+        const hash = await computeFastFingerprint(fullPath, stat.size);
         const existingByHash = byFingerprint.get(hash);
 
         if (existingByHash) {
@@ -184,11 +233,13 @@ export async function runNasScan(trigger: ScanJob['trigger'], username: string):
           existingByHash.relativePath = relPath;
           existingByHash.fileName = fileName;
           existingByHash.fileSize = stat.size;
-          existingByHash.fileModifiedAt = stat.mtime.toISOString();
+          existingByHash.fileModifiedAt = mtimeIso;
           existingByHash.isMissing = false;
           existingByHash.updatedAt = new Date().toISOString();
           seenPhotoIds.add(existingByHash.id);
           job.updatedCount += 1;
+          dirtyCount += 1;
+          await yieldToEventLoop();
           continue;
         }
 
@@ -239,14 +290,14 @@ export async function runNasScan(trigger: ScanJob['trigger'], username: string):
           projectIds = [project.id];
         }
 
-        const dims = isRaw ? { width: 0, height: 0 } : readImageDimensions(fullPath, ext);
+        const dims = isRaw ? { width: 0, height: 0 } : await readImageDimensionsAsync(fullPath, ext, stat.size);
         const now = new Date().toISOString();
         const newPhoto: Photo = {
           id: `ph-${crypto.randomUUID().slice(0, 8)}`,
           fileName,
           extension: ext,
           fileSize: stat.size,
-          fileModifiedAt: stat.mtime.toISOString(),
+          fileModifiedAt: mtimeIso,
           fingerprint: hash,
           width: dims.width,
           height: dims.height,
@@ -259,7 +310,7 @@ export async function runNasScan(trigger: ScanJob['trigger'], username: string):
           aperture: null,
           shutterSpeed: null,
           iso: null,
-          dateTaken: stat.mtime.toISOString(),
+          dateTaken: mtimeIso,
           dateSource: 'FILE_MODIFIED',
           status: 'NEW',
           isMissing: false,
@@ -289,10 +340,19 @@ export async function runNasScan(trigger: ScanJob['trigger'], username: string):
         byFingerprint.set(hash, newPhoto);
         byRelPath.set(relPath, newPhoto);
         job.newCount += 1;
+        dirtyCount += 1;
       } catch (err) {
         job.errorCount += 1;
         job.errorMessage = err instanceof Error ? err.message : 'Read error while scanning file.';
       }
+
+      // Periodically persist progress without blocking disk
+      if (dirtyCount >= 50) {
+        dirtyCount = 0;
+        saveDb(db);
+      }
+
+      await yieldToEventLoop();
     }
 
     // Mark disappeared files as MISSING without deleting records
@@ -312,18 +372,57 @@ export async function runNasScan(trigger: ScanJob['trigger'], username: string):
       username,
       'SCAN_COMPLETED',
       'SCAN',
-      jobId,
+      job.id,
       `Scanned ${job.scannedCount} files (${job.newCount} new, ${job.updatedCount} updated, ${job.missingCount} missing).`
     );
     saveDb(db);
   } catch (err) {
     job.status = 'FAILED';
+    job.currentPath = null;
     job.finishedAt = new Date().toISOString();
     job.errorMessage = err instanceof Error ? err.message : 'Scan failed unexpectedly.';
-    addAuditLog(db, username, 'SCAN_FAILED', 'SCAN', jobId, job.errorMessage);
+    addAuditLog(db, username, 'SCAN_FAILED', 'SCAN', job.id, job.errorMessage);
     saveDb(db);
   } finally {
     activeJobId = null;
   }
+}
+
+/**
+ * Starts a NAS scan job asynchronously in the background and immediately returns
+ * the RUNNING job record so Express HTTP requests and Docker healthchecks never stall.
+ */
+export function startNasScan(trigger: ScanJob['trigger'], username: string): ScanJob {
+  const db = getDb();
+  if (activeJobId) {
+    const existing = db.scanJobs.find((j) => j.id === activeJobId);
+    if (existing && existing.status === 'RUNNING') return existing;
+  }
+
+  cancelRequested = false;
+  const jobId = `scan-${crypto.randomUUID().slice(0, 8)}`;
+  const job: ScanJob = {
+    id: jobId,
+    status: 'RUNNING',
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    scannedCount: 0,
+    newCount: 0,
+    updatedCount: 0,
+    missingCount: 0,
+    errorCount: 0,
+    currentPath: 'Queued...',
+    errorMessage: null,
+    trigger,
+  };
+  db.scanJobs.unshift(job);
+  if (db.scanJobs.length > 50) db.scanJobs = db.scanJobs.slice(0, 50);
+  activeJobId = jobId;
+  saveDb(db);
+
+  setImmediate(() => {
+    void executeScanJob(job, username);
+  });
+
   return job;
 }
