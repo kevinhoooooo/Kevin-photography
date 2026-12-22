@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Search, Square, CheckSquare, X } from 'lucide-react';
+import { Check, RefreshCw, Search, Square, CheckSquare, X } from 'lucide-react';
 import { apiFetch, formatBytes, formatDate, formatGps, withPreviewToken } from '../../lib/api';
 import type { Category, Collection, Photo, PhotoStatus, Project, Tag } from '../../types';
 
@@ -18,6 +18,11 @@ const STATUS_OPTIONS: Array<{ value: string; label: string }> = [
 
 export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   const [photos, setPhotos] = useState<Photo[]>([]);
+  const [totalPhotos, setTotalPhotos] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [failedPreviewIds, setFailedPreviewIds] = useState<Record<string, boolean>>({});
   const [categories, setCategories] = useState<Category[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [collections, setCollections] = useState<Collection[]>([]);
@@ -53,20 +58,26 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   const [newTagText, setNewTagText] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const PAGE_SIZE = 120;
+
   const loadMetadata = async () => {
-    const [c, p, co, t] = await Promise.all([
-      apiFetch<{ categories: Category[] }>('/api/categories'),
-      apiFetch<{ projects: Project[] }>('/api/projects'),
-      apiFetch<{ collections: Collection[] }>('/api/collections'),
-      apiFetch<{ tags: Tag[] }>('/api/tags'),
-    ]);
-    setCategories(c.categories);
-    setProjects(p.projects);
-    setCollections(co.collections);
-    setTags(t.tags);
+    try {
+      const [c, p, co, t] = await Promise.all([
+        apiFetch<{ categories: Category[] }>('/api/categories'),
+        apiFetch<{ projects: Project[] }>('/api/projects'),
+        apiFetch<{ collections: Collection[] }>('/api/collections'),
+        apiFetch<{ tags: Tag[] }>('/api/tags'),
+      ]);
+      setCategories(c.categories);
+      setProjects(p.projects);
+      setCollections(co.collections);
+      setTags(t.tags);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load categories and filters.');
+    }
   };
 
-  const loadPhotos = async () => {
+  const buildFilterParams = (offset = 0) => {
     const params = new URLSearchParams();
     if (query.trim()) params.set('q', query.trim());
     if (statusFilter) params.set('status', statusFilter);
@@ -75,15 +86,51 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
     if (cameraFilter) params.set('camera', cameraFilter);
     if (lensFilter) params.set('lens', lensFilter);
     if (yearFilter) params.set('year', yearFilter);
-    const data = await apiFetch<{
-      photos: Photo[];
-      facets: { cameras: string[]; lenses: string[]; years: string[] };
-    }>(`/api/photos?${params.toString()}`);
-    setPhotos(data.photos);
-    setFacets(data.facets);
-    setActivePhotoId((prev) =>
-      prev && data.photos.some((p) => p.id === prev) ? prev : data.photos[0]?.id ?? null
-    );
+    params.set('limit', String(PAGE_SIZE));
+    params.set('offset', String(offset));
+    return params;
+  };
+
+  const loadPhotos = async (append = false) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const offset = append ? photos.length : 0;
+      const params = buildFilterParams(offset);
+      const data = await apiFetch<{
+        photos: Photo[];
+        facets: { cameras: string[]; lenses: string[]; years: string[] };
+        total: number;
+        hasMore?: boolean;
+      }>(`/api/photos?${params.toString()}`);
+      setPhotos((prev) => (append ? [...prev, ...data.photos] : data.photos));
+      setTotalPhotos(typeof data.total === 'number' ? data.total : data.photos.length);
+      setHasMore(Boolean(data.hasMore));
+      setFacets(data.facets);
+      if (!append) {
+        setActivePhotoId((prev) =>
+          prev && data.photos.some((p) => p.id === prev) ? prev : data.photos[0]?.id ?? null
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load photos from server.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const hasActiveFilters = Boolean(
+    query.trim() || statusFilter || categoryFilter || projectFilter || cameraFilter || lensFilter || yearFilter
+  );
+
+  const clearAllFilters = () => {
+    setQuery('');
+    setStatusFilter('');
+    setCategoryFilter('');
+    setProjectFilter('');
+    setCameraFilter('');
+    setLensFilter('');
+    setYearFilter('');
   };
 
   useEffect(() => {
@@ -91,7 +138,7 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   }, []);
 
   useEffect(() => {
-    loadPhotos();
+    loadPhotos(false);
   }, [query, statusFilter, categoryFilter, projectFilter, cameraFilter, lensFilter, yearFilter]);
 
   const activePhoto = useMemo(
@@ -176,21 +223,41 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
         <div>
           <h1 className="font-editorial text-3xl sm:text-4xl font-normal text-[#F2F2F2]">Library</h1>
           <p className="mt-1 text-xs text-[#999999] font-mono tabular-nums">
-            {photos.length} indexed {photos.length === 1 ? 'frame' : 'frames'}
+            {totalPhotos} indexed {totalPhotos === 1 ? 'frame' : 'frames'}
+            {photos.length < totalPhotos ? ` · showing ${photos.length}` : ''}
             {selectedIds.length > 0 ? ` · ${selectedIds.length} selected` : ''}
           </p>
         </div>
-        <div className="relative w-full sm:w-72">
-          <Search className="h-3.5 w-3.5 text-[#777777] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search filename, title, path..."
-            className="w-full h-10 pl-9 pr-3 bg-[#111111] border border-[#262626] text-xs text-[#F2F2F2] placeholder:text-[#666666] focus:outline-none focus:border-[#F2F2F2]"
-          />
+        <div className="flex items-center gap-2 w-full sm:w-auto">
+          <button
+            type="button"
+            onClick={() => {
+              loadMetadata();
+              loadPhotos(false);
+            }}
+            className="h-10 px-3 border border-[#262626] bg-[#111111] text-xs text-[#CCCCCC] hover:text-[#F2F2F2] hover:border-[#555555] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <div className="relative flex-1 sm:w-72">
+            <Search className="h-3.5 w-3.5 text-[#777777] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search filename, title, path..."
+              className="w-full h-10 pl-9 pr-3 bg-[#111111] border border-[#262626] text-xs text-[#F2F2F2] placeholder:text-[#666666] focus:outline-none focus:border-[#F2F2F2]"
+            />
+          </div>
         </div>
       </div>
+
+      {error && (
+        <div className="text-xs text-[#E5A3A3] border border-[#4A2525] bg-[#1C1111] px-4 py-3">
+          {error}
+        </div>
+      )}
 
       {toast && (
         <div className="text-xs text-[#F2F2F2] border border-[#404040] bg-[#161616] px-4 py-2.5">
@@ -408,65 +475,114 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
         </aside>
 
         {/* Center: Thumbnail Grid */}
-        <div className="xl:col-span-6">
-          {photos.length === 0 ? (
-            <div className="border border-[#1F1F1F] p-16 text-center text-sm text-[#8E8E8E]">
-              No photographs match the current filters.
+        <div className="xl:col-span-6 space-y-4">
+          {loading && photos.length === 0 ? (
+            <div className="border border-[#1F1F1F] p-16 text-center text-xs text-[#8E8E8E]">
+              Loading indexed photographs...
+            </div>
+          ) : photos.length === 0 ? (
+            <div className="border border-[#1F1F1F] p-14 text-center space-y-3">
+              <p className="text-sm text-[#CCCCCC]">
+                {hasActiveFilters
+                  ? 'No photographs match the current filters.'
+                  : 'No photographs indexed yet.'}
+              </p>
+              <p className="text-xs text-[#777777]">
+                {hasActiveFilters
+                  ? 'Clear active filters to inspect all indexed frames.'
+                  : 'Open NAS Sync to verify the /source mount path and run an incremental scan.'}
+              </p>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  className="mt-2 px-4 py-2 border border-[#333333] text-xs text-[#F2F2F2] hover:border-[#F2F2F2] cursor-pointer"
+                >
+                  Clear Filters
+                </button>
+              )}
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
-              {photos.map((photo) => {
-                const isSelected = selectedIds.includes(photo.id);
-                const isActive = activePhotoId === photo.id;
-                const primaryProject = photo.projectIds[0] ? projectMap.get(photo.projectIds[0])?.title : null;
-                return (
-                  <div
-                    key={photo.id}
-                    className={`group border transition-colors ${
-                      isActive ? 'border-[#F2F2F2]' : 'border-[#1F1F1F] hover:border-[#444444]'
-                    } bg-[#0E0E0E]`}
-                  >
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                {photos.map((photo) => {
+                  const isSelected = selectedIds.includes(photo.id);
+                  const isActive = activePhotoId === photo.id;
+                  const primaryProject = photo.projectIds[0] ? projectMap.get(photo.projectIds[0])?.title : null;
+                  const showFallback = photo.isRaw || failedPreviewIds[photo.id];
+                  return (
                     <div
-                      className="relative aspect-[4/3] bg-[#141414] overflow-hidden cursor-pointer"
-                      onClick={() => setActivePhotoId(photo.id)}
+                      key={photo.id}
+                      className={`group border transition-colors ${
+                        isActive ? 'border-[#F2F2F2]' : 'border-[#1F1F1F] hover:border-[#444444]'
+                      } bg-[#0E0E0E]`}
                     >
-                      <img
-                        src={withPreviewToken(photo.previewUrl)}
-                        alt={photo.title || photo.fileName}
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                        className="h-full w-full object-cover"
-                      />
-                      <button
-                        type="button"
-                        aria-label={`Select ${photo.fileName}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleSelect(photo.id);
-                        }}
-                        className="absolute top-2 left-2 h-7 w-7 flex items-center justify-center bg-[#0A0A0A]/80 text-[#F2F2F2] cursor-pointer"
+                      <div
+                        className="relative aspect-[4/3] bg-[#141414] overflow-hidden cursor-pointer flex items-center justify-center"
+                        onClick={() => setActivePhotoId(photo.id)}
                       >
-                        {isSelected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 opacity-70" />}
-                      </button>
-                    </div>
-                    <div
-                      className="p-2.5 cursor-pointer"
-                      onClick={() => setActivePhotoId(photo.id)}
-                    >
-                      <div className="flex items-baseline justify-between gap-2">
-                        <p className="font-mono text-[11px] text-[#F2F2F2] truncate">{photo.fileName}</p>
-                        <span className="font-mono text-[10px] text-[#999999] shrink-0">
-                          {photo.isMissing ? 'MISSING' : photo.status}
-                        </span>
+                        {showFallback ? (
+                          <div className="text-center px-3">
+                            <p className="font-mono text-xs text-[#CCCCCC]">{photo.format}</p>
+                            <p className="mt-1 text-[10px] text-[#777777]">
+                              {photo.isRaw ? 'RAW original (no browser preview)' : 'Preview unavailable'}
+                            </p>
+                          </div>
+                        ) : (
+                          <img
+                            src={withPreviewToken(photo.previewUrl)}
+                            alt={photo.title || photo.fileName}
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            onError={() =>
+                              setFailedPreviewIds((prev) => ({ ...prev, [photo.id]: true }))
+                            }
+                            className="h-full w-full object-cover"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`Select ${photo.fileName}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSelect(photo.id);
+                          }}
+                          className="absolute top-2 left-2 h-7 w-7 flex items-center justify-center bg-[#0A0A0A]/80 text-[#F2F2F2] cursor-pointer"
+                        >
+                          {isSelected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 opacity-70" />}
+                        </button>
                       </div>
-                      <p className="mt-0.5 text-[11px] text-[#777777] truncate">
-                        {primaryProject || photo.title || 'Unassigned'}
-                      </p>
+                      <div
+                        className="p-2.5 cursor-pointer"
+                        onClick={() => setActivePhotoId(photo.id)}
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <p className="font-mono text-[11px] text-[#F2F2F2] truncate">{photo.fileName}</p>
+                          <span className="font-mono text-[10px] text-[#999999] shrink-0">
+                            {photo.isMissing ? 'MISSING' : photo.status}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#777777] truncate">
+                          {primaryProject || photo.title || 'Unassigned'}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+              {hasMore && (
+                <div className="pt-2 text-center">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => loadPhotos(true)}
+                    className="px-5 py-2.5 border border-[#333333] text-xs text-[#F2F2F2] hover:border-[#F2F2F2] disabled:opacity-50 cursor-pointer"
+                  >
+                    {loading ? 'Loading...' : `Load More (${totalPhotos - photos.length} remaining)`}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -476,13 +592,25 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
             <p className="text-xs text-[#8E8E8E] py-12 text-center">Select a photograph to inspect metadata.</p>
           ) : (
             <>
-              <div className="aspect-[4/3] bg-[#141414] overflow-hidden">
-                <img
-                  src={withPreviewToken(activePhoto.previewUrl)}
-                  alt={activePhoto.title || activePhoto.fileName}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-contain"
-                />
+              <div className="aspect-[4/3] bg-[#141414] overflow-hidden flex items-center justify-center">
+                {activePhoto.isRaw || failedPreviewIds[activePhoto.id] ? (
+                  <div className="text-center px-4">
+                    <p className="font-mono text-xs text-[#CCCCCC]">{activePhoto.format}</p>
+                    <p className="mt-1 text-[11px] text-[#777777]">
+                      {activePhoto.isRaw ? 'RAW file preserved read-only on NAS' : 'Browser preview unavailable'}
+                    </p>
+                  </div>
+                ) : (
+                  <img
+                    src={withPreviewToken(activePhoto.previewUrl)}
+                    alt={activePhoto.title || activePhoto.fileName}
+                    referrerPolicy="no-referrer"
+                    onError={() =>
+                      setFailedPreviewIds((prev) => ({ ...prev, [activePhoto.id]: true }))
+                    }
+                    className="h-full w-full object-contain"
+                  />
+                )}
               </div>
 
               <div className="flex items-center justify-between border-b border-[#1F1F1F] pb-3">

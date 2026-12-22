@@ -224,12 +224,26 @@ export function AdminWebsite() {
 // ---------------------------------------------------------------------------
 export function AdminSync() {
   const [jobs, setJobs] = useState<ScanJob[]>([]);
-  const [statusInfo, setStatusInfo] = useState<{ sourceRoot: string; scanCron: string; active: ScanJob | null } | null>(null);
+  const [statusInfo, setStatusInfo] = useState<{
+    sourceRoot: string;
+    mountPath?: string;
+    mountAccessible?: boolean;
+    indexedPhotos?: number;
+    scanCron: string;
+    active: ScanJob | null;
+  } | null>(null);
   const [scanning, setScanning] = useState(false);
 
   const load = async () => {
     const [st, jb] = await Promise.all([
-      apiFetch<{ sourceRoot: string; scanCron: string; active: ScanJob | null }>('/api/sync/status'),
+      apiFetch<{
+        sourceRoot: string;
+        mountPath?: string;
+        mountAccessible?: boolean;
+        indexedPhotos?: number;
+        scanCron: string;
+        active: ScanJob | null;
+      }>('/api/sync/status'),
       apiFetch<{ jobs: ScanJob[] }>('/api/sync/jobs'),
     ]);
     setStatusInfo(st);
@@ -308,12 +322,21 @@ export function AdminSync() {
 
       <div className="grid grid-cols-1 sm:grid-cols-3 border border-[#262626] bg-[#262626] gap-px text-xs">
         <div className="bg-[#0E0E0E] p-5">
-          <p className="text-[#8E8E8E]">Source Root</p>
-          <p className="mt-2 font-mono text-[#F2F2F2] break-all">{statusInfo?.sourceRoot || '—'}</p>
+          <p className="text-[#8E8E8E]">Mounted Path</p>
+          <p className="mt-2 font-mono text-[#F2F2F2] break-all">
+            {statusInfo?.mountPath || statusInfo?.sourceRoot || '—'}
+          </p>
+          {typeof statusInfo?.mountAccessible === 'boolean' && (
+            <p className={`mt-1.5 font-mono text-[11px] ${statusInfo.mountAccessible ? 'text-[#9ED9B0]' : 'text-[#E5A3A3]'}`}>
+              {statusInfo.mountAccessible ? 'Accessible (read-only)' : 'Not found / not mounted'}
+            </p>
+          )}
         </div>
         <div className="bg-[#0E0E0E] p-5">
-          <p className="text-[#8E8E8E]">Mount Policy</p>
-          <p className="mt-2 font-mono text-[#F2F2F2]">Read-Only (/source:ro)</p>
+          <p className="text-[#8E8E8E]">Indexed in Database</p>
+          <p className="mt-2 font-mono text-[#F2F2F2] tabular-nums">
+            {typeof statusInfo?.indexedPhotos === 'number' ? `${statusInfo.indexedPhotos} photos` : '—'}
+          </p>
         </div>
         <div className="bg-[#0E0E0E] p-5">
           <p className="text-[#8E8E8E]">Scheduled Cron</p>
@@ -341,7 +364,14 @@ export function AdminSync() {
               <tr key={job.id} className="hover:bg-[#121212]">
                 <td className="py-3 px-4 text-[#D6D6D6] whitespace-nowrap">{formatDate(job.startedAt, true)}</td>
                 <td className="py-3 px-4 text-[#999999]">{job.trigger}</td>
-                <td className="py-3 px-4 text-[#F2F2F2]">{job.status}</td>
+                <td className="py-3 px-4 text-[#F2F2F2]">
+                  <div>{job.status}</div>
+                  {job.errorMessage && (
+                    <div className="mt-1 font-sans text-[11px] text-[#E5A3A3] max-w-xs break-words">
+                      {job.errorMessage}
+                    </div>
+                  )}
+                </td>
                 <td className="py-3 px-4 text-right text-[#D6D6D6]">{job.scannedCount}</td>
                 <td className="py-3 px-4 text-right text-[#D6D6D6]">{job.newCount}</td>
                 <td className="py-3 px-4 text-right text-[#D6D6D6]">{job.updatedCount}</td>

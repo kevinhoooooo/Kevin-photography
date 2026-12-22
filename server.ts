@@ -425,10 +425,16 @@ app.get('/api/photos', requireAuth, (req, res) => {
     list = list.filter((p) => p.projectIds.includes(projectId));
   }
   if (categoryId) {
+    const cat = db.categories.find((c) => c.id === categoryId);
     const projectIdsInCat = new Set(
       db.projects.filter((pr) => pr.categoryId === categoryId).map((pr) => pr.id)
     );
-    list = list.filter((p) => p.projectIds.some((pid) => projectIdsInCat.has(pid)));
+    const folderPrefix = cat ? `${cat.folderName}/` : null;
+    list = list.filter(
+      (p) =>
+        p.projectIds.some((pid) => projectIdsInCat.has(pid)) ||
+        (folderPrefix ? Boolean(p.relativePath && p.relativePath.startsWith(folderPrefix)) : false)
+    );
   }
   if (camera) list = list.filter((p) => p.cameraModel === camera);
   if (lens) list = list.filter((p) => p.lensModel === lens);
@@ -445,6 +451,15 @@ app.get('/api/photos', requireAuth, (req, res) => {
 
   list.sort((a, b) => (b.dateTaken || '').localeCompare(a.dateTaken || ''));
 
+  const total = list.length;
+  const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : NaN;
+  const rawOffset = typeof req.query.offset === 'string' ? Number(req.query.offset) : 0;
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+  const paged =
+    Number.isFinite(rawLimit) && rawLimit > 0
+      ? list.slice(offset, offset + Math.min(Math.floor(rawLimit), 500))
+      : list;
+
   const facets = {
     cameras: Array.from(new Set(db.photos.map((p) => p.cameraModel).filter((v): v is string => Boolean(v)))).sort(),
     lenses: Array.from(new Set(db.photos.map((p) => p.lensModel).filter((v): v is string => Boolean(v)))).sort(),
@@ -454,9 +469,10 @@ app.get('/api/photos', requireAuth, (req, res) => {
   };
 
   res.json({
-    photos: list.map(toAdminPhoto),
+    photos: paged.map(toAdminPhoto),
     facets,
-    total: list.length,
+    total,
+    hasMore: offset + paged.length < total,
   });
 });
 
@@ -957,6 +973,9 @@ app.get('/api/sync/status', requireAuth, (_req, res) => {
     active,
     latest: db.scanJobs[0] ?? null,
     sourceRoot: db.siteConfig.scanRootLabel,
+    mountPath: NAS_SOURCE_ROOT,
+    mountAccessible: fs.existsSync(NAS_SOURCE_ROOT),
+    indexedPhotos: db.photos.length,
     readOnly: true,
     scanCron: db.siteConfig.scanCron,
   });

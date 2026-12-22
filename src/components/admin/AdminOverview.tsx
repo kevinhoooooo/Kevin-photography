@@ -118,7 +118,7 @@ export function AdminOverview({ onNavigateTab }: AdminOverviewProps) {
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <button
           type="button"
-          onClick={() => onNavigateTab('library', { status: 'SELECTED' })}
+          onClick={() => onNavigateTab('library', { status: 'NEW' })}
           className="text-left border border-[#262626] bg-[#0E0E0E] hover:border-[#666666] p-6 transition-colors cursor-pointer"
         >
           <FolderCheck className="h-4 w-4 text-[#CCCCCC] mb-4" strokeWidth={1.5} />
