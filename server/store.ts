@@ -59,7 +59,6 @@ const GENERATED_ASSETS_DIR = path.resolve(APP_ROOT, 'src', 'assets', 'images');
 export function ensureDirectories() {
   for (const dir of [
     DATA_DIR,
-    NAS_SOURCE_ROOT,
     CACHE_DIR,
     path.join(CACHE_DIR, 'thumbnails'),
     path.join(CACHE_DIR, 'previews'),
@@ -98,7 +97,21 @@ function findAssetFile(prefix: string): string | null {
   return match ? path.join(GENERATED_ASSETS_DIR, match) : null;
 }
 
+function shouldSeedDemoArchive(): boolean {
+  return (
+    process.env.NODE_ENV !== 'production' &&
+    !process.env.PHOTO_ROOT &&
+    fs.existsSync(GENERATED_ASSETS_DIR)
+  );
+}
+
 function seedNasFiles() {
+  if (!shouldSeedDemoArchive()) {
+    return {} as Record<string, { fullPath: string; relPath: string; size: number; mtime: string; hash: string }>;
+  }
+
+  fs.mkdirSync(NAS_SOURCE_ROOT, { recursive: true });
+
   const layout = [
     {
       prefix: 'hero_kyoto_twilight',
@@ -130,10 +143,11 @@ function seedNasFiles() {
 
   for (const item of layout) {
     const src = findAssetFile(item.prefix);
+    if (!src) continue;
     const dest = path.resolve(NAS_SOURCE_ROOT, item.rel);
     if (!isPathInside(NAS_SOURCE_ROOT, dest)) continue;
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    if (src && !fs.existsSync(dest)) {
+    if (!fs.existsSync(dest)) {
       fs.copyFileSync(src, dest);
     }
     if (fs.existsSync(dest)) {
@@ -152,6 +166,7 @@ function seedNasFiles() {
 
 function buildInitialDb(): DatabaseSchema {
   ensureDirectories();
+  const demoMode = shouldSeedDemoArchive();
   const files = seedNasFiles();
   const now = new Date().toISOString();
 
@@ -556,9 +571,9 @@ function buildInitialDb(): DatabaseSchema {
     categories,
     tags,
     photos,
-    projects,
-    collections,
-    scanJobs,
+    projects: demoMode ? projects : [],
+    collections: demoMode ? collections : [],
+    scanJobs: demoMode ? scanJobs : [],
     auditLogs: [
       {
         id: 'audit-init',
@@ -566,12 +581,22 @@ function buildInitialDb(): DatabaseSchema {
         action: 'ARCHIVE_INITIALIZED',
         entityType: 'SYSTEM',
         entityId: null,
-        detail: `Indexed ${photos.length} source files from read-only NAS archive.`,
+        detail: demoMode
+          ? `Indexed ${photos.length} demo source files from local preview archive.`
+          : 'Initialized clean archive ready for read-only NAS scan.',
         createdAt: now,
       },
     ],
     backups: [],
-    siteConfig,
+    siteConfig: demoMode
+      ? siteConfig
+      : {
+          ...siteConfig,
+          heroPhotoId: null,
+          aboutPhotoId: null,
+          featuredProjectIds: [],
+          featuredCollectionIds: [],
+        },
   };
 }
 

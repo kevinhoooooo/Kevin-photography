@@ -1,24 +1,22 @@
 services:
   web:
-    # 将下面的镜像地址替换为你的 GitHub 用户名/仓库名（全小写）
-    image: ghcr.io/${GITHUB_REPO:-your-username/kevin-photography}:latest
+    image: ghcr.io/kevinhoooooo/kevin-photography:latest
     container_name: kevin-photo-web
     restart: unless-stopped
     ports:
       - "${APP_PORT:-3080}:3000"
+    env_file:
+      - ./.env
     environment:
       - NODE_ENV=production
       - PORT=3000
       - PHOTO_ROOT=/source
       - CACHE_DIR=/app/cache
       - BACKUP_DIR=/app/backups
-      - TIMEZONE=${TIMEZONE:-Asia/Shanghai}
-      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
-      - SCAN_CRON=${SCAN_CRON:-0 3 * * *}
     volumes:
       # 极空间原始摄影素材路径（只读挂载，程序绝不会修改原图）
       - "${PHOTO_ROOT}:/source:ro"
+      # 数据、缓存、备份持久化目录
       - "./database:/app/data"
       - "./cache:/app/cache"
       - "./backups:/app/backups"
@@ -29,8 +27,8 @@ services:
       retries: 3
       start_period: 15s
 
-  # 可选：自动检测并拉取最新 GHCR 镜像重启容器
-  # 如需启用，在启动时加参数：docker compose --profile autoupdate up -d
+  # 可选：自动检查并拉取新版镜像重启容器
+  # 需要时用：docker compose --profile autoupdate up -d
   watchtower:
     image: containrrr/watchtower:latest
     container_name: kevin-photo-watchtower
