@@ -1,0 +1,174 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Category {
+  id         String    @id @default(cuid())
+  name       String
+  slug       String    @unique
+  folderName String    @unique
+  sortOrder  Int       @default(0)
+  isActive   Boolean   @default(true)
+  projects   Project[]
+}
+
+model Photo {
+  id               String            @id @default(cuid())
+  filePath         String
+  relativePath     String            @unique
+  fileName         String
+  extension        String
+  fileSize         Int
+  fileModifiedAt   DateTime
+  fingerprint      String            @unique
+  width            Int
+  height           Int
+  format           String
+  cameraMake       String?
+  cameraModel      String?
+  lensModel        String?
+  focalLength      String?
+  focalLength35mm  String?
+  aperture         String?
+  shutterSpeed     String?
+  iso              Int?
+  dateTaken        DateTime?
+  dateSource       String            @default("EXIF")
+  gpsLatitude      Float?
+  gpsLongitude     Float?
+  status           String            @default("NEW")
+  isMissing        Boolean           @default(false)
+  isRaw            Boolean           @default(false)
+  title            String?
+  caption          String?
+  notes            String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  projectLinks     ProjectPhoto[]
+  collectionLinks  CollectionPhoto[]
+  tagLinks         PhotoTag[]
+
+  @@index([status])
+  @@index([dateTaken])
+  @@index([isMissing])
+}
+
+model Project {
+  id           String         @id @default(cuid())
+  categoryId   String
+  category     Category       @relation(fields: [categoryId], references: [id])
+  title        String
+  slug         String         @unique
+  folderName   String?
+  description  String         @default("")
+  location     String         @default("")
+  year         Int
+  coverPhotoId String?
+  sortOrder    Int            @default(0)
+  isPublished  Boolean        @default(false)
+  publishedAt  DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  photos       ProjectPhoto[]
+
+  @@index([categoryId])
+  @@index([isPublished])
+}
+
+model ProjectPhoto {
+  id        String   @id @default(cuid())
+  projectId String
+  photoId   String
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  photo     Photo    @relation(fields: [photoId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, photoId])
+}
+
+model Collection {
+  id           String            @id @default(cuid())
+  title        String
+  slug         String            @unique
+  description  String            @default("")
+  coverPhotoId String?
+  sortOrder    Int               @default(0)
+  isPublished  Boolean           @default(false)
+  publishedAt  DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+  photos       CollectionPhoto[]
+}
+
+model CollectionPhoto {
+  id           String     @id @default(cuid())
+  collectionId String
+  photoId      String
+  sortOrder    Int        @default(0)
+  collection   Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  photo        Photo      @relation(fields: [photoId], references: [id], onDelete: Cascade)
+
+  @@unique([collectionId, photoId])
+}
+
+model Tag {
+  id     String     @id @default(cuid())
+  name   String
+  slug   String     @unique
+  photos PhotoTag[]
+}
+
+model PhotoTag {
+  id      String @id @default(cuid())
+  photoId String
+  tagId   String
+  photo   Photo  @relation(fields: [photoId], references: [id], onDelete: Cascade)
+  tag     Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@unique([photoId, tagId])
+}
+
+model ScanJob {
+  id           String    @id @default(cuid())
+  status       String
+  startedAt    DateTime  @default(now())
+  finishedAt   DateTime?
+  scannedCount Int       @default(0)
+  newCount     Int       @default(0)
+  updatedCount Int       @default(0)
+  missingCount Int       @default(0)
+  errorCount   Int       @default(0)
+  currentPath  String?
+  errorMessage String?
+}
+
+model SiteSetting {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+model AdminUser {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  action     String
+  entityType String
+  entityId   String?
+  detail     String
+  createdAt  DateTime @default(now())
+}

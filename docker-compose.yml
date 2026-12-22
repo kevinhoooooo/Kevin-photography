@@ -1,0 +1,38 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kevin-photo-web
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3080}:3000"
+    env_file:
+      - ./app/config/.env
+    volumes:
+      - "${PHOTO_ROOT}:/source:ro"
+      - "./database:/app/data"
+      - "./cache:/app/cache"
+      - "./backups:/app/backups"
+      - "./app/logs:/app/logs"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/public/home"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: kevin-photo-worker
+    restart: unless-stopped
+    env_file:
+      - ./app/config/.env
+    volumes:
+      - "${PHOTO_ROOT}:/source:ro"
+      - "./database:/app/data"
+      - "./cache:/app/cache"
+      - "./app/logs:/app/logs"
+    depends_on:
+      - web
