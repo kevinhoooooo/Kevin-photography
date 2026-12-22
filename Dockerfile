@@ -24,3 +24,4 @@ RUN mkdir -p /app/data /app/cache /app/backups /source
 
 EXPOSE 3000
 CMD ["tsx", "server.ts"]
+
