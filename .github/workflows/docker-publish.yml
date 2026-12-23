@@ -52,3 +52,18 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Export image tarball (.tar.gz)
+        run: |
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]'):latest"
+          docker pull "$IMAGE"
+          docker save "$IMAGE" | gzip > kevin-photography-amd64.tar.gz
+          ls -lh kevin-photography-amd64.tar.gz
+
+      - name: Upload image artifact for manual download
+        uses: actions/upload-artifact@v4
+        with:
+          name: kevin-photography-amd64-image
+          path: kevin-photography-amd64.tar.gz
+          retention-days: 14
+
