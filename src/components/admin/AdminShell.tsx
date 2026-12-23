@@ -158,10 +158,12 @@ export function AdminShell({ username, onExitToSite, onLogout }: AdminShellProps
     </div>
   );
 
+  const isSplitPaneTab = activeTab === 'library' || activeTab === 'projects' || activeTab === 'collections';
+
   return (
     <div className="min-h-screen bg-[#0A0A0A] text-[#F2F2F2] flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-60 shrink-0 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-52 2xl:w-60 shrink-0 sticky top-0 h-screen">
         {renderSidebarContent()}
       </aside>
 
@@ -175,7 +177,7 @@ export function AdminShell({ username, onExitToSite, onLogout }: AdminShellProps
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 shrink-0 border-b border-[#1E1E1E] bg-[#0A0A0A]/90 backdrop-blur-md px-5 lg:px-10 flex items-center justify-between sticky top-0 z-30">
+        <header className="h-14 shrink-0 border-b border-[#1E1E1E] bg-[#0A0A0A]/95 backdrop-blur-md px-5 lg:px-7 flex items-center justify-between sticky top-0 z-30">
           <div className="flex items-center gap-3 text-xs text-[#999999]">
             <button
               type="button"
@@ -198,7 +200,13 @@ export function AdminShell({ username, onExitToSite, onLogout }: AdminShellProps
           </button>
         </header>
 
-        <main className="flex-1 p-5 lg:p-10 max-w-[1600px] w-full mx-auto">
+        <main
+          className={
+            isSplitPaneTab
+              ? 'flex-1 w-full p-4 lg:p-5 xl:h-[calc(100vh-3.5rem)] xl:overflow-hidden flex flex-col min-h-0'
+              : 'flex-1 w-full p-5 lg:p-8 xl:p-10'
+          }
+        >
           {activeTab === 'overview' && <AdminOverview onNavigateTab={navigateTab} />}
           {activeTab === 'library' && <AdminLibrary key={libraryPresetStatus} initialStatus={libraryPresetStatus} />}
           {activeTab === 'projects' && <AdminProjectsCollections mode="projects" />}

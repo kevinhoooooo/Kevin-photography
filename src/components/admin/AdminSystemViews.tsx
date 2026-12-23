@@ -18,7 +18,7 @@ export function AdminWebsite() {
     Promise.all([
       apiFetch<{ config: SiteConfig }>('/api/site-config'),
       apiFetch<{ categories: Category[] }>('/api/categories'),
-      apiFetch<{ photos: Photo[] }>('/api/photos'),
+      apiFetch<{ photos: Photo[] }>('/api/photos?status=PUBLISHED&limit=300'),
       apiFetch<{ projects: Project[] }>('/api/projects'),
       apiFetch<{ collections: Collection[] }>('/api/collections'),
     ]).then(([cfg, cat, ph, pr, co]) => {
@@ -56,7 +56,7 @@ export function AdminWebsite() {
   };
 
   return (
-    <div className="space-y-8 animate-fade-rise max-w-4xl">
+    <div className="space-y-8 animate-fade-rise max-w-6xl">
       <div className="flex items-end justify-between border-b border-[#262626] pb-5">
         <div>
           <h1 className="font-editorial text-3xl sm:text-4xl font-normal text-[#F2F2F2]">Website</h1>
@@ -441,7 +441,7 @@ export function AdminSettings() {
   };
 
   return (
-    <div className="space-y-10 animate-fade-rise max-w-4xl">
+    <div className="space-y-10 animate-fade-rise max-w-6xl">
       <div className="border-b border-[#262626] pb-5">
         <h1 className="font-editorial text-3xl sm:text-4xl font-normal text-[#F2F2F2]">Settings</h1>
         <p className="mt-1 text-xs text-[#999999]">Scanner schedule, WebP image cache quality, and administrator security.</p>

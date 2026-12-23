@@ -74,34 +74,22 @@ function parseExifDate(raw: string): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-function readJpegExif(buf: Buffer): ParsedJpegExif {
+function readTiffExif(buf: Buffer, tiffStart: number): ParsedJpegExif {
   const result: ParsedJpegExif = { ...EMPTY_EXIF };
-  if (buf.length < 12 || buf[0] !== 0xff || buf[1] !== 0xd8) return result;
-  let offset = 2;
-  let tiffStart = -1;
-  while (offset + 4 < buf.length) {
-    if (buf[offset] !== 0xff) break;
-    const marker = buf[offset + 1];
-    if (marker === 0xda || marker === 0xd9) break;
-    const segLen = buf.readUInt16BE(offset + 2);
-    if (segLen < 2 || offset + 2 + segLen > buf.length) break;
-    if (marker === 0xe1 && segLen >= 8 && buf.toString('ascii', offset + 4, offset + 10) === 'Exif\0\0') {
-      tiffStart = offset + 10;
-      break;
-    }
-    offset += 2 + segLen;
-  }
   if (tiffStart < 0 || tiffStart + 8 > buf.length) return result;
 
   const byteOrder = buf.toString('ascii', tiffStart, tiffStart + 2);
   const le = byteOrder === 'II';
   if (!le && byteOrder !== 'MM') return result;
 
+  const magic = le ? buf.readUInt16LE(tiffStart + 2) : buf.readUInt16BE(tiffStart + 2);
+  if (magic !== 42 && magic !== 43) return result;
+
   const readU16 = (pos: number) => (le ? buf.readUInt16LE(pos) : buf.readUInt16BE(pos));
   const readU32 = (pos: number) => (le ? buf.readUInt32LE(pos) : buf.readUInt32BE(pos));
 
   const readRational = (pos: number): number | null => {
-    if (pos + 8 > buf.length) return null;
+    if (pos < 0 || pos + 8 > buf.length) return null;
     const num = readU32(pos);
     const den = readU32(pos + 4);
     if (!den) return null;
@@ -109,17 +97,20 @@ function readJpegExif(buf: Buffer): ParsedJpegExif {
   };
 
   const readAscii = (count: number, valOffset: number): string | null => {
-    if (count <= 0) return null;
+    if (count <= 0 || count > 512) return null;
     const start = count <= 4 ? valOffset : tiffStart + readU32(valOffset);
     if (start < 0 || start + count > buf.length) return null;
     const s = buf.toString('utf-8', start, start + count).replace(/\0+$/g, '').trim();
     return s || null;
   };
 
-  const readIfd = (ifdRelOffset: number, onTag: (tag: number, type: number, count: number, valPos: number) => void): number => {
+  const readIfd = (
+    ifdRelOffset: number,
+    onTag: (tag: number, type: number, count: number, valPos: number) => void
+  ) => {
     const abs = tiffStart + ifdRelOffset;
-    if (ifdRelOffset <= 0 || abs + 2 > buf.length) return 0;
-    const entries = readU16(abs);
+    if (ifdRelOffset <= 0 || abs + 2 > buf.length) return;
+    const entries = Math.min(readU16(abs), 256);
     for (let i = 0; i < entries; i++) {
       const entryPos = abs + 2 + i * 12;
       if (entryPos + 12 > buf.length) break;
@@ -128,50 +119,116 @@ function readJpegExif(buf: Buffer): ParsedJpegExif {
       const count = readU32(entryPos + 4);
       onTag(tag, type, count, entryPos + 8);
     }
-    return 0;
   };
 
   let exifIfdOffset = 0;
+  let subIfdOffset = 0;
   const ifd0Offset = readU32(tiffStart + 4);
-  readIfd(ifd0Offset, (tag, _type, count, valPos) => {
+  readIfd(ifd0Offset, (tag, type, count, valPos) => {
     if (tag === 0x010f) result.cameraMake = readAscii(count, valPos);
     else if (tag === 0x0110) result.cameraModel = readAscii(count, valPos);
+    else if (tag === 0xa434 && !result.lensModel) result.lensModel = readAscii(count, valPos);
     else if (tag === 0x0132 && !result.dateTaken) {
       const raw = readAscii(count, valPos);
       if (raw) result.dateTaken = parseExifDate(raw);
     } else if (tag === 0x8769 && valPos + 4 <= buf.length) {
       exifIfdOffset = readU32(valPos);
+    } else if (tag === 0x014a && (type === 4 || type === 13) && valPos + 4 <= buf.length) {
+      subIfdOffset = readU32(valPos);
     }
   });
 
-  if (exifIfdOffset > 0) {
-    readIfd(exifIfdOffset, (tag, type, count, valPos) => {
-      if (tag === 0x9003) {
-        const raw = readAscii(count, valPos);
-        if (raw) result.dateTaken = parseExifDate(raw);
-      } else if (tag === 0xa434) {
-        result.lensModel = readAscii(count, valPos);
+  const parseExifIfd = (offset: number) => {
+    if (offset <= 0) return;
+    readIfd(offset, (tag, type, count, valPos) => {
+      if (tag === 0x9003 || tag === 0x9004) {
+        if (!result.dateTaken || tag === 0x9003) {
+          const raw = readAscii(count, valPos);
+          if (raw) result.dateTaken = parseExifDate(raw);
+        }
+      } else if (tag === 0xa434 || tag === 0x0095) {
+        const val = readAscii(count, valPos);
+        if (val && !result.lensModel) result.lensModel = val;
       } else if (tag === 0x920a && type === 5 && valPos + 4 <= buf.length) {
         const val = readRational(tiffStart + readU32(valPos));
-        if (val && val > 0 && val < 5000) result.focalLength = `${Math.round(val)}mm`;
+        if (val && val > 0 && val < 5000 && !result.focalLength) {
+          result.focalLength = `${Math.round(val)}mm`;
+        }
       } else if (tag === 0x829d && type === 5 && valPos + 4 <= buf.length) {
         const val = readRational(tiffStart + readU32(valPos));
-        if (val && val > 0 && val < 128) {
+        if (val && val > 0 && val < 128 && !result.aperture) {
           result.aperture = `f/${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)}`;
         }
       } else if (tag === 0x829a && type === 5 && valPos + 4 <= buf.length) {
         const val = readRational(tiffStart + readU32(valPos));
-        if (val && val > 0) {
+        if (val && val > 0 && !result.shutterSpeed) {
           result.shutterSpeed = val >= 1 ? `${val.toFixed(1)}s` : `1/${Math.round(1 / val)}s`;
         }
-      } else if (tag === 0x8827 && (type === 3 || type === 4)) {
+      } else if ((tag === 0x8827 || tag === 0x8833) && (type === 3 || type === 4)) {
         const iso = type === 3 ? readU16(valPos) : readU32(valPos);
-        if (iso > 0 && iso < 10000000) result.iso = iso;
+        if (iso > 0 && iso < 10000000 && !result.iso) result.iso = iso;
       }
     });
+  };
+
+  parseExifIfd(exifIfdOffset);
+  if (!result.lensModel && subIfdOffset > 0 && subIfdOffset !== exifIfdOffset) {
+    parseExifIfd(subIfdOffset);
   }
 
   return result;
+}
+
+function readJpegExif(buf: Buffer): ParsedJpegExif {
+  if (buf.length < 12 || buf[0] !== 0xff || buf[1] !== 0xd8) return { ...EMPTY_EXIF };
+  let offset = 2;
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+    if (offset >= buf.length) break;
+    const marker = buf[offset];
+    if (marker === 0xda || marker === 0xd9) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      offset += 1;
+      continue;
+    }
+    if (offset + 3 >= buf.length) break;
+    const segLen = buf.readUInt16BE(offset + 1);
+    if (segLen < 2) break;
+    const dataStart = offset + 3;
+    // Check APP1 Exif header even if the trailing MakerNote/thumbnail extends past our read buffer
+    if (
+      marker === 0xe1 &&
+      dataStart + 14 <= buf.length &&
+      buf.toString('ascii', dataStart, dataStart + 6) === 'Exif\0\0'
+    ) {
+      return readTiffExif(buf, dataStart + 6);
+    }
+    if (offset + 1 + segLen > buf.length) break;
+    offset = offset + 1 + segLen;
+  }
+  return { ...EMPTY_EXIF };
+}
+
+function readWebpExif(buf: Buffer): ParsedJpegExif {
+  if (buf.length < 16 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP') {
+    return { ...EMPTY_EXIF };
+  }
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    const fourcc = buf.toString('ascii', pos, pos + 4);
+    const size = buf.readUInt32LE(pos + 4);
+    const payload = pos + 8;
+    if (fourcc === 'EXIF' && payload + 8 <= buf.length) {
+      const hasPrefix = buf.toString('ascii', payload, payload + 6) === 'Exif\0\0';
+      return readTiffExif(buf, hasPrefix ? payload + 6 : payload);
+    }
+    pos = payload + size + (size % 2);
+  }
+  return { ...EMPTY_EXIF };
 }
 
 async function readImageMetadataAsync(
@@ -182,7 +239,7 @@ async function readImageMetadataAsync(
   let handle: fs.promises.FileHandle | null = null;
   try {
     handle = await fs.promises.open(filePath, 'r');
-    const maxLen = Math.min(fileSize, 128 * 1024);
+    const maxLen = Math.min(fileSize, 256 * 1024);
     const buf = Buffer.allocUnsafe(maxLen);
     const { bytesRead } = await handle.read(buf, 0, maxLen, 0);
     const slice = buf.subarray(0, bytesRead);
@@ -196,9 +253,27 @@ async function readImageMetadataAsync(
       }
       return { ...dims, exif };
     }
+    if (ext === 'WEBP') {
+      let exif: ParsedJpegExif = EMPTY_EXIF;
+      try {
+        exif = readWebpExif(slice);
+      } catch {
+        exif = EMPTY_EXIF;
+      }
+      return { width: 1600, height: 1067, exif };
+    }
     if (ext === 'PNG') {
       const dims = readPngDimensions(slice) ?? { width: 1600, height: 1067 };
       return { ...dims, exif: EMPTY_EXIF };
+    }
+    if (ext === 'TIF' || ext === 'TIFF' || ext === 'DNG' || ext === 'ARW' || ext === 'NEF' || ext === 'CR2') {
+      let exif: ParsedJpegExif = EMPTY_EXIF;
+      try {
+        exif = readTiffExif(slice, 0);
+      } catch {
+        exif = EMPTY_EXIF;
+      }
+      return { width: 0, height: 0, exif };
     }
   } catch {
     // fallback below
@@ -375,39 +450,44 @@ async function executeScanJob(job: ScanJob, username: string): Promise<void> {
             existingByPath.isMissing = false;
             changed = true;
           }
-          if (
-            !isRaw &&
-            (ext === 'JPG' || ext === 'JPEG') &&
-            !existingByPath.cameraModel &&
-            !existingByPath.lensModel &&
-            existingByPath.dateSource === 'FILE_MODIFIED'
-          ) {
+          if (!existingByPath.cameraModel || !existingByPath.lensModel) {
             const meta = await readImageMetadataAsync(fullPath, ext, stat.size);
-            if (meta.width > 0 && meta.height > 0) {
+            if (!isRaw && meta.width > 0 && meta.height > 0 && existingByPath.width <= 0) {
               existingByPath.width = meta.width;
               existingByPath.height = meta.height;
+              changed = true;
             }
-            if (
-              meta.exif.cameraModel ||
-              meta.exif.cameraMake ||
-              meta.exif.lensModel ||
-              meta.exif.focalLength ||
-              meta.exif.aperture ||
-              meta.exif.shutterSpeed ||
-              meta.exif.iso ||
-              meta.exif.dateTaken
-            ) {
+            if (meta.exif.cameraMake && !existingByPath.cameraMake) {
               existingByPath.cameraMake = meta.exif.cameraMake;
+              changed = true;
+            }
+            if (meta.exif.cameraModel && !existingByPath.cameraModel) {
               existingByPath.cameraModel = meta.exif.cameraModel;
+              changed = true;
+            }
+            if (meta.exif.lensModel && !existingByPath.lensModel) {
               existingByPath.lensModel = meta.exif.lensModel;
+              changed = true;
+            }
+            if (meta.exif.focalLength && !existingByPath.focalLength) {
               existingByPath.focalLength = meta.exif.focalLength;
+              changed = true;
+            }
+            if (meta.exif.aperture && !existingByPath.aperture) {
               existingByPath.aperture = meta.exif.aperture;
+              changed = true;
+            }
+            if (meta.exif.shutterSpeed && !existingByPath.shutterSpeed) {
               existingByPath.shutterSpeed = meta.exif.shutterSpeed;
+              changed = true;
+            }
+            if (meta.exif.iso && !existingByPath.iso) {
               existingByPath.iso = meta.exif.iso;
-              if (meta.exif.dateTaken) {
-                existingByPath.dateTaken = meta.exif.dateTaken;
-                existingByPath.dateSource = 'EXIF';
-              }
+              changed = true;
+            }
+            if (meta.exif.dateTaken && existingByPath.dateSource !== 'EXIF') {
+              existingByPath.dateTaken = meta.exif.dateTaken;
+              existingByPath.dateSource = 'EXIF';
               changed = true;
             }
           }
@@ -486,9 +566,7 @@ async function executeScanJob(job: ScanJob, username: string): Promise<void> {
           projectIds = [project.id];
         }
 
-        const meta = isRaw
-          ? { width: 0, height: 0, exif: EMPTY_EXIF }
-          : await readImageMetadataAsync(fullPath, ext, stat.size);
+        const meta = await readImageMetadataAsync(fullPath, ext, stat.size);
         const now = new Date().toISOString();
         const newPhoto: Photo = {
           id: `ph-${crypto.randomUUID().slice(0, 8)}`,

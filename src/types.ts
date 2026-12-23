@@ -83,6 +83,7 @@ export interface Project {
   location: string;
   year: number;
   coverPhotoId: string | null;
+  coverPreviewUrl?: string | null;
   sortOrder: number;
   isPublished: boolean;
   publishedAt: string | null;
@@ -112,6 +113,7 @@ export interface Collection {
   slug: string;
   description: string;
   coverPhotoId: string | null;
+  coverPreviewUrl?: string | null;
   sortOrder: number;
   isPublished: boolean;
   publishedAt: string | null;

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Check, RefreshCw, Search, Square, CheckSquare, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, RefreshCw, Search, Square, CheckSquare, X, RotateCcw } from 'lucide-react';
 import { apiFetch, formatBytes, formatDate, formatGps, withPreviewToken } from '../../lib/api';
 import type { Category, Collection, Photo, PhotoStatus, Project, Tag } from '../../types';
 
@@ -15,6 +15,8 @@ const STATUS_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'ARCHIVED', label: 'Archived' },
   { value: 'MISSING', label: 'Missing' },
 ];
+
+const PAGE_SIZE = 120;
 
 export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   const [photos, setPhotos] = useState<Photo[]>([]);
@@ -34,6 +36,7 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   });
 
   // Filters
+  const [queryInput, setQueryInput] = useState('');
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState(initialStatus);
   const [categoryFilter, setCategoryFilter] = useState('');
@@ -58,7 +61,13 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   const [newTagText, setNewTagText] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const PAGE_SIZE = 120;
+  const gridScrollRef = useRef<HTMLDivElement>(null);
+
+  // Debounce search input so typing stays instant without hammering server
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(queryInput), 220);
+    return () => window.clearTimeout(timer);
+  }, [queryInput]);
 
   const loadMetadata = async () => {
     try {
@@ -111,6 +120,7 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
         setActivePhotoId((prev) =>
           prev && data.photos.some((p) => p.id === prev) ? prev : data.photos[0]?.id ?? null
         );
+        if (gridScrollRef.current) gridScrollRef.current.scrollTop = 0;
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load photos from server.');
@@ -124,6 +134,7 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   );
 
   const clearAllFilters = () => {
+    setQueryInput('');
     setQuery('');
     setStatusFilter('');
     setCategoryFilter('');
@@ -154,9 +165,37 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
     }
   }, [activePhoto?.id]);
 
+  // Keyboard navigation in Library (arrow keys to step, Space to toggle select)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || confirmPublishBatch) return;
+      if (photos.length === 0) return;
+
+      const idx = photos.findIndex((p) => p.id === activePhotoId);
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const nextIdx = idx < 0 ? 0 : Math.min(photos.length - 1, idx + 1);
+        setActivePhotoId(photos[nextIdx].id);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const prevIdx = idx <= 0 ? 0 : idx - 1;
+        setActivePhotoId(photos[prevIdx].id);
+      } else if (e.key === ' ' && activePhotoId) {
+        e.preventDefault();
+        setSelectedIds((prev) =>
+          prev.includes(activePhotoId) ? prev.filter((id) => id !== activePhotoId) : [...prev, activePhotoId]
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [photos, activePhotoId, confirmPublishBatch]);
+
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3500);
+    window.setTimeout(() => setToast(null), 3200);
   };
 
   const toggleSelect = (id: string) => {
@@ -164,22 +203,38 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
   };
 
   const selectAllVisible = () => {
-    if (selectedIds.length === photos.length) {
+    if (selectedIds.length === photos.length && photos.length > 0) {
       setSelectedIds([]);
     } else {
       setSelectedIds(photos.map((p) => p.id));
     }
   };
 
+  // Instant optimistic single-photo update without reloading the entire photo grid
   const savePhotoPatch = async (patch: Record<string, unknown>, message: string) => {
     if (!activePhoto) return;
     setSaving(true);
     try {
-      await apiFetch(`/api/photos/${encodeURIComponent(activePhoto.id)}`, {
+      const updated = await apiFetch<Photo>(`/api/photos/${encodeURIComponent(activePhoto.id)}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
-      await loadPhotos();
+      if (statusFilter && updated.status !== statusFilter && statusFilter !== 'MISSING') {
+        // Photo moved out of current status filter
+        setPhotos((prev) => {
+          const remaining = prev.filter((p) => p.id !== updated.id);
+          if (activePhotoId === updated.id) {
+            setActivePhotoId(remaining[0]?.id ?? null);
+          }
+          return remaining;
+        });
+        setTotalPhotos((prev) => Math.max(0, prev - 1));
+      } else {
+        setPhotos((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+      }
+      if ('collectionIds' in patch) {
+        loadMetadata().catch(() => {});
+      }
       notify(message);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Save failed.');
@@ -202,32 +257,39 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
 
   const executeBatch = async (payload: Record<string, unknown>, label: string) => {
     if (selectedIds.length === 0) return;
-    await apiFetch('/api/photos/batch', {
-      method: 'POST',
-      body: JSON.stringify({ photoIds: selectedIds, ...payload }),
-    });
-    setConfirmPublishBatch(null);
-    setSelectedIds([]);
-    setBatchTagInput('');
-    await loadMetadata();
-    await loadPhotos();
-    notify(label);
+    try {
+      await apiFetch('/api/photos/batch', {
+        method: 'POST',
+        body: JSON.stringify({ photoIds: selectedIds, ...payload }),
+      });
+      setConfirmPublishBatch(null);
+      setSelectedIds([]);
+      setBatchTagInput('');
+      await Promise.all([loadMetadata(), loadPhotos(false)]);
+      notify(label);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Batch action failed.');
+    }
   };
 
   const tagMap = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags]);
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
 
   return (
-    <div className="space-y-6 animate-fade-rise">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#262626] pb-5">
-        <div>
-          <h1 className="font-editorial text-3xl sm:text-4xl font-normal text-[#F2F2F2]">Library</h1>
-          <p className="mt-1 text-xs text-[#999999] font-mono tabular-nums">
+    <div className="xl:flex xl:flex-col xl:h-full xl:min-h-0 xl:overflow-hidden space-y-4 xl:space-y-3 animate-fade-rise">
+      {/* Compact Sticky Top Toolbar */}
+      <div className="shrink-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#222222] pb-3.5">
+        <div className="flex items-baseline gap-3 min-w-0">
+          <h1 className="font-editorial text-2xl sm:text-3xl font-normal text-[#F2F2F2] whitespace-nowrap">
+            Library
+          </h1>
+          <p className="text-xs text-[#999999] font-mono tabular-nums truncate">
             {totalPhotos} indexed {totalPhotos === 1 ? 'frame' : 'frames'}
             {photos.length < totalPhotos ? ` · showing ${photos.length}` : ''}
             {selectedIds.length > 0 ? ` · ${selectedIds.length} selected` : ''}
           </p>
         </div>
+
         <div className="flex items-center gap-2 w-full sm:w-auto">
           <button
             type="button"
@@ -235,64 +297,77 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
               loadMetadata();
               loadPhotos(false);
             }}
-            className="h-10 px-3 border border-[#262626] bg-[#111111] text-xs text-[#CCCCCC] hover:text-[#F2F2F2] hover:border-[#555555] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            className="h-9 px-3 border border-[#262626] bg-[#111111] text-xs text-[#CCCCCC] hover:text-[#F2F2F2] hover:border-[#555555] inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
-          <div className="relative flex-1 sm:w-72">
+          <div className="relative flex-1 sm:w-80 2xl:w-96">
             <Search className="h-3.5 w-3.5 text-[#777777] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search filename, title, path..."
-              className="w-full h-10 pl-9 pr-3 bg-[#111111] border border-[#262626] text-xs text-[#F2F2F2] placeholder:text-[#666666] focus:outline-none focus:border-[#F2F2F2]"
+              value={queryInput}
+              onChange={(e) => setQueryInput(e.target.value)}
+              placeholder="Search filename, title, camera, path..."
+              className="w-full h-9 pl-9 pr-8 bg-[#111111] border border-[#262626] text-xs text-[#F2F2F2] placeholder:text-[#666666] focus:outline-none focus:border-[#F2F2F2]"
             />
+            {queryInput && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => {
+                  setQueryInput('');
+                  setQuery('');
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#777777] hover:text-[#F2F2F2] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </div>
 
       {error && (
-        <div className="text-xs text-[#E5A3A3] border border-[#4A2525] bg-[#1C1111] px-4 py-3">
+        <div className="shrink-0 text-xs text-[#E5A3A3] border border-[#4A2525] bg-[#1C1111] px-4 py-2.5">
           {error}
         </div>
       )}
 
       {toast && (
-        <div className="text-xs text-[#F2F2F2] border border-[#404040] bg-[#161616] px-4 py-2.5">
+        <div className="shrink-0 text-xs text-[#F2F2F2] border border-[#404040] bg-[#161616] px-4 py-2">
           {toast}
         </div>
       )}
 
       {/* Batch Action Bar */}
       {selectedIds.length > 0 && (
-        <div className="flex flex-wrap items-center gap-3 border border-[#333333] bg-[#121212] p-3 text-xs">
-          <span className="font-mono text-[#F2F2F2] mr-2 tabular-nums">
+        <div className="shrink-0 flex flex-wrap items-center gap-2.5 border border-[#333333] bg-[#121212] px-3 py-2.5 text-xs">
+          <span className="font-mono text-[#F2F2F2] mr-1 tabular-nums whitespace-nowrap">
             {selectedIds.length} selected
           </span>
           <button
             type="button"
             onClick={() => executeBatch({ action: 'SET_STATUS', status: 'SELECTED' }, `Marked ${selectedIds.length} as Selected`)}
-            className="px-3 py-1.5 border border-[#333333] text-[#F2F2F2] hover:border-[#F2F2F2] cursor-pointer"
+            className="h-8 px-2.5 border border-[#333333] text-[#F2F2F2] hover:border-[#F2F2F2] cursor-pointer whitespace-nowrap"
           >
             Mark Selected
           </button>
           <button
             type="button"
             onClick={() => setConfirmPublishBatch('PUBLISHED')}
-            className="px-3 py-1.5 bg-[#F2F2F2] text-[#0A0A0A] font-medium hover:bg-white cursor-pointer"
+            className="h-8 px-3 bg-[#F2F2F2] text-[#0A0A0A] font-medium hover:bg-white cursor-pointer whitespace-nowrap"
           >
-            Publish Selected
+            Publish
           </button>
           <button
             type="button"
             onClick={() => setConfirmPublishBatch('ARCHIVED')}
-            className="px-3 py-1.5 border border-[#333333] text-[#CCCCCC] hover:border-[#888888] cursor-pointer"
+            className="h-8 px-2.5 border border-[#333333] text-[#CCCCCC] hover:border-[#888888] cursor-pointer whitespace-nowrap"
           >
             Archive
           </button>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <input
               type="text"
               value={batchTagInput}
@@ -309,11 +384,11 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
               Apply
             </button>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <select
               value={batchProjectId}
               onChange={(e) => setBatchProjectId(e.target.value)}
-              className="h-8 px-2 bg-[#0A0A0A] border border-[#262626] text-[#F2F2F2] focus:outline-none"
+              className="h-8 px-2 bg-[#0A0A0A] border border-[#262626] text-[#F2F2F2] focus:outline-none max-w-[160px]"
             >
               <option value="">Assign project...</option>
               {projects.map((p) => (
@@ -323,17 +398,20 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
             <button
               type="button"
               disabled={!batchProjectId}
-              onClick={() => executeBatch({ action: 'ADD_TO_PROJECT', projectId: batchProjectId }, `Assigned ${selectedIds.length} photos to project`)}
+              onClick={() => {
+                executeBatch({ action: 'ADD_TO_PROJECT', projectId: batchProjectId }, `Assigned ${selectedIds.length} photos to project`);
+                setBatchProjectId('');
+              }}
               className="h-8 px-2.5 border border-[#333333] text-[#CCCCCC] hover:text-[#F2F2F2] disabled:opacity-40 cursor-pointer"
             >
               Add
             </button>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <select
               value={batchCollectionId}
               onChange={(e) => setBatchCollectionId(e.target.value)}
-              className="h-8 px-2 bg-[#0A0A0A] border border-[#262626] text-[#F2F2F2] focus:outline-none"
+              className="h-8 px-2 bg-[#0A0A0A] border border-[#262626] text-[#F2F2F2] focus:outline-none max-w-[175px]"
             >
               <option value="">Add to collection...</option>
               {collections.map((c) => (
@@ -359,29 +437,29 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
           <button
             type="button"
             onClick={() => setSelectedIds([])}
-            className="ml-auto text-[#999999] hover:text-[#F2F2F2] cursor-pointer"
+            className="ml-auto text-[#999999] hover:text-[#F2F2F2] cursor-pointer whitespace-nowrap"
           >
             Clear
           </button>
         </div>
       )}
 
-      {/* 3-Column Library Workspace */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left: Facet Filters */}
-        <aside className="xl:col-span-2 space-y-6 text-xs border-b xl:border-b-0 xl:border-r border-[#1F1F1F] pb-6 xl:pb-0 xl:pr-5">
+      {/* Full-Height Split-Pane 3-Column Workstation */}
+      <div className="xl:flex-1 xl:min-h-0 grid grid-cols-1 xl:grid-cols-[210px_minmax(0,1fr)_350px] 2xl:grid-cols-[232px_minmax(0,1fr)_400px] gap-5 items-stretch xl:overflow-hidden">
+        {/* Left: Pinned Facet Filters */}
+        <aside className="xl:h-full xl:overflow-y-auto space-y-5 text-xs border-b xl:border-b-0 xl:border-r border-[#1F1F1F] pb-5 xl:pb-6 xl:pr-4">
           <div>
-            <p className="text-[#8E8E8E] mb-2.5">Status</p>
+            <p className="text-[#8E8E8E] mb-2">Status</p>
             <div className="flex flex-wrap xl:flex-col gap-1">
               {STATUS_OPTIONS.map((opt) => (
                 <button
                   key={opt.label}
                   type="button"
                   onClick={() => setStatusFilter(opt.value)}
-                  className={`text-left px-2.5 py-1.5 transition-colors cursor-pointer ${
+                  className={`text-left px-2.5 py-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                     statusFilter === opt.value
-                      ? 'bg-[#1C1C1C] text-[#F2F2F2]'
-                      : 'text-[#999999] hover:text-[#F2F2F2]'
+                      ? 'bg-[#1C1C1C] text-[#F2F2F2] font-medium'
+                      : 'text-[#999999] hover:text-[#F2F2F2] hover:bg-[#121212]'
                   }`}
                 >
                   {opt.label}
@@ -390,98 +468,130 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
             </div>
           </div>
 
-          <div>
-            <label htmlFor="lib-cat" className="block text-[#8E8E8E] mb-2">Category</label>
-            <select
-              id="lib-cat"
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
-              className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none"
-            >
-              <option value="">All categories</option>
-              {categories.map((c) => (
-                <option key={c.id} value={c.id}>{c.name}</option>
-              ))}
-            </select>
+          <div className="space-y-3.5">
+            <div>
+              <label htmlFor="lib-cat" className="block text-[#8E8E8E] mb-1.5">Category</label>
+              <select
+                id="lib-cat"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none focus:border-[#666666]"
+              >
+                <option value="">All categories</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="lib-proj" className="block text-[#8E8E8E] mb-1.5">Project</label>
+              <select
+                id="lib-proj"
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none focus:border-[#666666]"
+              >
+                <option value="">All projects</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>{p.title}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="lib-year" className="block text-[#8E8E8E] mb-1.5">Year</label>
+              <select
+                id="lib-year"
+                value={yearFilter}
+                onChange={(e) => setYearFilter(e.target.value)}
+                className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none focus:border-[#666666]"
+              >
+                <option value="">All years</option>
+                {facets.years.map((y) => (
+                  <option key={y} value={y}>{y}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="lib-cam" className="block text-[#8E8E8E] mb-1.5">Camera</label>
+              <select
+                id="lib-cam"
+                value={cameraFilter}
+                onChange={(e) => setCameraFilter(e.target.value)}
+                className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none focus:border-[#666666]"
+              >
+                <option value="">
+                  {facets.cameras.length > 0 ? 'All cameras' : 'No camera EXIF yet'}
+                </option>
+                {facets.cameras.map((cam) => (
+                  <option key={cam} value={cam}>{cam}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="lib-lens" className="block text-[#8E8E8E] mb-1.5">Lens</label>
+              <select
+                id="lib-lens"
+                value={lensFilter}
+                onChange={(e) => setLensFilter(e.target.value)}
+                className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none focus:border-[#666666]"
+              >
+                <option value="">
+                  {facets.lenses.length > 0 ? 'All lenses' : 'No lens EXIF yet'}
+                </option>
+                {facets.lenses.map((lens) => (
+                  <option key={lens} value={lens}>{lens}</option>
+                ))}
+              </select>
+            </div>
           </div>
 
-          <div>
-            <label htmlFor="lib-proj" className="block text-[#8E8E8E] mb-2">Project</label>
-            <select
-              id="lib-proj"
-              value={projectFilter}
-              onChange={(e) => setProjectFilter(e.target.value)}
-              className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none"
+          <div className="space-y-2 pt-1">
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="w-full h-9 border border-[#333333] text-[#F2F2F2] hover:border-[#F2F2F2] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset Filters
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={selectAllVisible}
+              className="w-full h-9 border border-[#262626] text-[#CCCCCC] hover:border-[#666666] cursor-pointer"
             >
-              <option value="">All projects</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>{p.title}</option>
-              ))}
-            </select>
+              {selectedIds.length === photos.length && photos.length > 0 ? 'Deselect All' : 'Select All Visible'}
+            </button>
           </div>
-
-          <div>
-            <label htmlFor="lib-year" className="block text-[#8E8E8E] mb-2">Year</label>
-            <select
-              id="lib-year"
-              value={yearFilter}
-              onChange={(e) => setYearFilter(e.target.value)}
-              className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none"
-            >
-              <option value="">All years</option>
-              {facets.years.map((y) => (
-                <option key={y} value={y}>{y}</option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="lib-cam" className="block text-[#8E8E8E] mb-2">Camera</label>
-            <select
-              id="lib-cam"
-              value={cameraFilter}
-              onChange={(e) => setCameraFilter(e.target.value)}
-              className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none"
-            >
-              <option value="">All cameras</option>
-              {facets.cameras.map((cam) => (
-                <option key={cam} value={cam}>{cam}</option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="lib-lens" className="block text-[#8E8E8E] mb-2">Lens</label>
-            <select
-              id="lib-lens"
-              value={lensFilter}
-              onChange={(e) => setLensFilter(e.target.value)}
-              className="w-full h-9 px-2 bg-[#111111] border border-[#262626] text-[#F2F2F2] focus:outline-none"
-            >
-              <option value="">All lenses</option>
-              {facets.lenses.map((lens) => (
-                <option key={lens} value={lens}>{lens}</option>
-              ))}
-            </select>
-          </div>
-
-          <button
-            type="button"
-            onClick={selectAllVisible}
-            className="w-full py-2 border border-[#262626] text-[#CCCCCC] hover:border-[#666666] cursor-pointer"
-          >
-            {selectedIds.length === photos.length && photos.length > 0 ? 'Deselect All' : 'Select All Visible'}
-          </button>
+          <p className="hidden xl:block text-[11px] text-[#666666] leading-relaxed">
+            Shortcuts: Arrows navigate · Space selects.
+          </p>
         </aside>
 
-        {/* Center: Thumbnail Grid */}
-        <div className="xl:col-span-6 space-y-4">
+        {/* Center: Independently Scrollable Thumbnail Grid */}
+        <div
+          ref={gridScrollRef}
+          className="xl:h-full xl:overflow-y-auto xl:pr-2 space-y-4 min-h-0"
+        >
           {loading && photos.length === 0 ? (
-            <div className="border border-[#1F1F1F] p-16 text-center text-xs text-[#8E8E8E]">
-              Loading indexed photographs...
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 2xl:grid-cols-5 min-[2000px]:grid-cols-6 gap-3.5">
+              {Array.from({ length: 12 }).map((_, idx) => (
+                <div key={idx} className="border border-[#1A1A1A] bg-[#0E0E0E]">
+                  <div className="aspect-[4/3] bg-[#141414] animate-pulse" />
+                  <div className="p-2.5 space-y-1.5">
+                    <div className="h-3 w-2/3 bg-[#181818] animate-pulse" />
+                    <div className="h-2.5 w-1/2 bg-[#141414] animate-pulse" />
+                  </div>
+                </div>
+              ))}
             </div>
           ) : photos.length === 0 ? (
-            <div className="border border-[#1F1F1F] p-14 text-center space-y-3">
+            <div className="border border-[#1F1F1F] p-16 text-center space-y-3">
               <p className="text-sm text-[#CCCCCC]">
                 {hasActiveFilters
                   ? 'No photographs match the current filters.'
@@ -504,7 +614,7 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 2xl:grid-cols-5 min-[2000px]:grid-cols-6 gap-3.5 pb-4">
                 {photos.map((photo) => {
                   const isSelected = selectedIds.includes(photo.id);
                   const isActive = activePhotoId === photo.id;
@@ -514,8 +624,10 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                     <div
                       key={photo.id}
                       className={`group border transition-colors ${
-                        isActive ? 'border-[#F2F2F2]' : 'border-[#1F1F1F] hover:border-[#444444]'
-                      } bg-[#0E0E0E]`}
+                        isActive
+                          ? 'border-[#F2F2F2] bg-[#141414]'
+                          : 'border-[#1F1F1F] hover:border-[#4A4A4A] bg-[#0E0E0E]'
+                      }`}
                     >
                       <div
                         className="relative aspect-[4/3] bg-[#141414] overflow-hidden cursor-pointer flex items-center justify-center"
@@ -525,15 +637,16 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                           <div className="text-center px-3">
                             <p className="font-mono text-xs text-[#CCCCCC]">{photo.format}</p>
                             <p className="mt-1 text-[10px] text-[#777777]">
-                              {photo.isRaw ? 'RAW original (no browser preview)' : 'Preview unavailable'}
+                              {photo.isRaw ? 'RAW original' : 'Preview unavailable'}
                             </p>
                           </div>
                         ) : (
                           <img
-                            src={withPreviewToken(photo.previewUrl)}
+                            src={withPreviewToken(photo.previewUrl, 'thumb')}
                             alt={photo.title || photo.fileName}
                             referrerPolicy="no-referrer"
                             loading="lazy"
+                            decoding="async"
                             onError={() =>
                               setFailedPreviewIds((prev) => ({ ...prev, [photo.id]: true }))
                             }
@@ -547,9 +660,13 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                             e.stopPropagation();
                             toggleSelect(photo.id);
                           }}
-                          className="absolute top-2 left-2 h-7 w-7 flex items-center justify-center bg-[#0A0A0A]/80 text-[#F2F2F2] cursor-pointer"
+                          className={`absolute top-2 left-2 h-7 w-7 flex items-center justify-center transition-opacity cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#F2F2F2] text-[#0A0A0A] opacity-100'
+                              : 'bg-[#0A0A0A]/75 text-[#F2F2F2] opacity-80 group-hover:opacity-100'
+                          }`}
                         >
-                          {isSelected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 opacity-70" />}
+                          {isSelected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4" />}
                         </button>
                       </div>
                       <div
@@ -571,7 +688,7 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                 })}
               </div>
               {hasMore && (
-                <div className="pt-2 text-center">
+                <div className="pb-6 text-center">
                   <button
                     type="button"
                     disabled={loading}
@@ -586,10 +703,12 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
           )}
         </div>
 
-        {/* Right: Detail Inspector */}
-        <aside className="xl:col-span-4 border border-[#262626] bg-[#0E0E0E] p-5 space-y-5">
+        {/* Right: Pinned, Independently Scrollable Inspector */}
+        <aside className="xl:h-full xl:overflow-y-auto border border-[#242424] bg-[#0E0E0E] p-4 2xl:p-5 space-y-5">
           {!activePhoto ? (
-            <p className="text-xs text-[#8E8E8E] py-12 text-center">Select a photograph to inspect metadata.</p>
+            <p className="text-xs text-[#8E8E8E] py-16 text-center">
+              Select a photograph to inspect metadata and curation controls.
+            </p>
           ) : (
             <>
               <div className="aspect-[4/3] bg-[#141414] overflow-hidden flex items-center justify-center">
@@ -602,9 +721,10 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                   </div>
                 ) : (
                   <img
-                    src={withPreviewToken(activePhoto.previewUrl)}
+                    src={withPreviewToken(activePhoto.previewUrl, 'preview')}
                     alt={activePhoto.title || activePhoto.fileName}
                     referrerPolicy="no-referrer"
+                    decoding="async"
                     onError={() =>
                       setFailedPreviewIds((prev) => ({ ...prev, [activePhoto.id]: true }))
                     }
@@ -613,14 +733,15 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                 )}
               </div>
 
-              <div className="flex items-center justify-between border-b border-[#1F1F1F] pb-3">
-                <div>
-                  <p className="font-mono text-xs text-[#F2F2F2]">{activePhoto.fileName}</p>
+              <div className="flex items-start justify-between gap-2 border-b border-[#1F1F1F] pb-3">
+                <div className="min-w-0">
+                  <p className="font-mono text-xs text-[#F2F2F2] truncate">{activePhoto.fileName}</p>
                   <p className="text-[11px] text-[#8E8E8E] font-mono tabular-nums mt-0.5">
-                    {activePhoto.width} × {activePhoto.height} · {formatBytes(activePhoto.fileSize)} · {activePhoto.format}
+                    {activePhoto.width > 0 ? `${activePhoto.width} × ${activePhoto.height} · ` : ''}
+                    {formatBytes(activePhoto.fileSize)} · {activePhoto.format}
                   </p>
                 </div>
-                <span className="text-[11px] font-mono text-[#CCCCCC]">
+                <span className="text-[10px] font-mono text-[#CCCCCC] shrink-0">
                   {activePhoto.isMissing ? 'MISSING' : activePhoto.status}
                 </span>
               </div>
@@ -688,10 +809,10 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                       'Saved photo metadata.'
                     )
                   }
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#F2F2F2] text-[#0A0A0A] text-xs font-medium hover:bg-white cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#F2F2F2] text-[#0A0A0A] text-xs font-medium hover:bg-white cursor-pointer disabled:opacity-50"
                 >
                   <Check className="h-3.5 w-3.5" />
-                  Save Details
+                  {saving ? 'Saving...' : 'Save Details'}
                 </button>
               </div>
 
@@ -728,6 +849,12 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
                     type="text"
                     value={newTagText}
                     onChange={(e) => setNewTagText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddTag();
+                      }
+                    }}
                     placeholder="New tag..."
                     className="flex-1 h-8 px-2 bg-[#141414] border border-[#262626] text-[#F2F2F2] focus:outline-none"
                   />
@@ -786,7 +913,7 @@ export function AdminLibrary({ initialStatus = '' }: AdminLibraryProps) {
               </div>
 
               {/* EXIF & Private NAS Fields */}
-              <dl className="border-t border-[#1F1F1F] pt-4 space-y-2 text-[11px] font-mono tabular-nums">
+              <dl className="border-t border-[#1F1F1F] pt-4 space-y-2 text-[11px] font-mono tabular-nums pb-2">
                 <div className="flex justify-between gap-4">
                   <dt className="text-[#777777]">Captured</dt>
                   <dd className="text-[#D6D6D6] text-right">{formatDate(activePhoto.dateTaken, true)}</dd>

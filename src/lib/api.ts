@@ -33,11 +33,15 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   return data as T;
 }
 
-export function withPreviewToken(url: string | undefined): string {
+export function withPreviewToken(url: string | undefined, size?: 'thumb' | 'preview'): string {
   if (!url) return '';
-  if (!authToken) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}token=${encodeURIComponent(authToken)}`;
+  let next = url;
+  if (size) {
+    next += `${next.includes('?') ? '&' : '?'}size=${size}`;
+  }
+  if (!authToken) return next;
+  const sep = next.includes('?') ? '&' : '?';
+  return `${next}${sep}token=${encodeURIComponent(authToken)}`;
 }
 
 export function formatBytes(bytes: number): string {

@@ -68,19 +68,106 @@ const MIME_BY_EXT: Record<string, string> = {
   HEIF: 'image/heif',
 };
 
-function sendImageFile(res: Response, photo: Photo, cacheControl: string) {
+const THUMB_DIR = path.join(CACHE_DIR, 'thumbnails');
+const inFlightThumbs = new Map<string, Promise<string | null>>();
+
+let sharpModulePromise: Promise<typeof import('sharp') | null> | null = null;
+function loadSharp() {
+  if (!sharpModulePromise) {
+    sharpModulePromise = import('sharp').catch(() => null);
+  }
+  return sharpModulePromise;
+}
+
+const THUMB_WIDTHS: Record<string, number> = {
+  thumb: 480,
+  preview: 1400,
+};
+
+async function ensureCachedWebp(photo: Photo, sizeKey: 'thumb' | 'preview'): Promise<string | null> {
+  if (!photo.filePath || photo.isRaw) return null;
+  const ext = photo.extension.toUpperCase();
+  if (!['JPG', 'JPEG', 'PNG', 'WEBP', 'TIF', 'TIFF'].includes(ext)) return null;
+
+  const targetWidth = THUMB_WIDTHS[sizeKey];
+  const cacheName = `${photo.fingerprint.slice(0, 24)}_${sizeKey}.webp`;
+  const cachePath = path.resolve(THUMB_DIR, cacheName);
+  if (!isPathInside(THUMB_DIR, cachePath)) return null;
+  if (fs.existsSync(cachePath)) return cachePath;
+
+  const existing = inFlightThumbs.get(cachePath);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const sharpMod = await loadSharp();
+      if (!sharpMod) return null;
+      const sharpFn = ((sharpMod as unknown as { default?: unknown }).default ?? sharpMod) as (
+        input: string
+      ) => {
+        rotate: () => {
+          resize: (opts: { width: number; height: number; fit: 'inside'; withoutEnlargement: boolean }) => {
+            webp: (opts: { quality: number }) => { toFile: (outPath: string) => Promise<unknown> };
+          };
+        };
+      };
+      await fs.promises.mkdir(THUMB_DIR, { recursive: true });
+      const tmpPath = `${cachePath}.${process.pid}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+      const quality = sizeKey === 'thumb' ? 76 : Math.max(70, Math.min(92, getDb().siteConfig.webpQuality || 84));
+      await sharpFn(photo.filePath!)
+        .rotate()
+        .resize({ width: targetWidth, height: targetWidth, fit: 'inside', withoutEnlargement: true })
+        .webp({ quality })
+        .toFile(tmpPath);
+      await fs.promises.rename(tmpPath, cachePath);
+      return cachePath;
+    } catch {
+      return null;
+    } finally {
+      inFlightThumbs.delete(cachePath);
+    }
+  })();
+
+  inFlightThumbs.set(cachePath, task);
+  return task;
+}
+
+async function sendImageFile(
+  req: Request,
+  res: Response,
+  photo: Photo,
+  cacheControl: string,
+  size?: 'thumb' | 'preview'
+) {
   if (!photo.filePath || !isPathInside(NAS_SOURCE_ROOT, photo.filePath)) {
     res.status(404).json({ error: 'Source file unavailable.' });
+    return;
+  }
+  const etag = `"${photo.fingerprint.slice(0, 16)}${size ? `-${size}` : ''}"`;
+  if (req.headers['if-none-match'] === etag) {
+    res.status(304).end();
     return;
   }
   if (!fs.existsSync(photo.filePath)) {
     res.status(404).json({ error: 'Source file missing from storage.' });
     return;
   }
+
+  if (size) {
+    const cached = await ensureCachedWebp(photo, size);
+    if (cached) {
+      res.setHeader('Content-Type', 'image/webp');
+      res.setHeader('Cache-Control', cacheControl);
+      res.setHeader('ETag', etag);
+      fs.createReadStream(cached).pipe(res);
+      return;
+    }
+  }
+
   const mime = MIME_BY_EXT[photo.extension.toUpperCase()] || 'application/octet-stream';
   res.setHeader('Content-Type', mime);
   res.setHeader('Cache-Control', cacheControl);
-  res.setHeader('ETag', `"${photo.fingerprint.slice(0, 16)}"`);
+  res.setHeader('ETag', etag);
   fs.createReadStream(photo.filePath).pipe(res);
 }
 
@@ -243,7 +330,9 @@ app.get('/api/public/photos/:id/image', (req, res) => {
     res.status(403).json({ error: 'Photo is not publicly accessible.' });
     return;
   }
-  sendImageFile(res, photo, 'public, max-age=300, must-revalidate');
+  const rawSize = typeof req.query.size === 'string' ? req.query.size : '';
+  const size = rawSize === 'thumb' || rawSize === 'preview' ? rawSize : undefined;
+  void sendImageFile(req, res, photo, 'public, max-age=604800, immutable', size);
 });
 
 // ---------------------------------------------------------------------------
@@ -411,8 +500,13 @@ app.get('/api/photos', requireAuth, (req, res) => {
   const lens = typeof req.query.lens === 'string' ? req.query.lens : '';
   const year = typeof req.query.year === 'string' ? req.query.year : '';
   const missingOnly = req.query.missing === 'true';
+  const idsParam = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
 
   let list = [...db.photos];
+  if (idsParam) {
+    const idSet = new Set(idsParam.split(',').map((s) => s.trim()).filter(Boolean));
+    list = list.filter((p) => idSet.has(p.id));
+  }
   if (missingOnly) {
     list = list.filter((p) => p.isMissing);
   } else if (status === 'MISSING') {
@@ -493,7 +587,9 @@ app.get('/api/photos/:id/preview', requireAuth, (req, res) => {
     res.status(404).json({ error: 'Photo not found.' });
     return;
   }
-  sendImageFile(res, photo, 'private, max-age=300');
+  const rawSize = typeof req.query.size === 'string' ? req.query.size : '';
+  const size = rawSize === 'thumb' || rawSize === 'preview' ? rawSize : undefined;
+  void sendImageFile(req, res, photo, 'private, max-age=604800, immutable', size);
 });
 
 app.patch('/api/photos/:id', requireAuth, (req, res) => {
@@ -631,8 +727,18 @@ app.post('/api/photos/batch', requireAuth, (req, res) => {
 // Projects
 app.get('/api/projects', requireAuth, (_req, res) => {
   const db = getDb();
+  const photoMap = new Map(db.photos.map((p) => [p.id, p]));
   res.json({
-    projects: [...db.projects].sort((a, b) => a.sortOrder - b.sortOrder),
+    projects: [...db.projects]
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((pr) => {
+        const coverId = pr.coverPhotoId || pr.photoIds[0] || null;
+        const cover = coverId ? photoMap.get(coverId) : undefined;
+        return {
+          ...pr,
+          coverPreviewUrl: cover ? toAdminPhoto(cover).previewUrl : null,
+        };
+      }),
   });
 });
 
@@ -755,8 +861,18 @@ app.delete('/api/projects/:id', requireAuth, (req, res) => {
 // Collections
 app.get('/api/collections', requireAuth, (_req, res) => {
   const db = getDb();
+  const photoMap = new Map(db.photos.map((p) => [p.id, p]));
   res.json({
-    collections: [...db.collections].sort((a, b) => a.sortOrder - b.sortOrder),
+    collections: [...db.collections]
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((co) => {
+        const coverId = co.coverPhotoId || co.photoIds[0] || null;
+        const cover = coverId ? photoMap.get(coverId) : undefined;
+        return {
+          ...co,
+          coverPreviewUrl: cover ? toAdminPhoto(cover).previewUrl : null,
+        };
+      }),
   });
 });
 
